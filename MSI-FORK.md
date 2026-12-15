@@ -1,0 +1,53 @@
+# MSI fork: Basalt for one machine, one model
+
+This is a private fork of Basalt v0.7.3 (branch `msi-5080`). Upstream's contribution rules in CONTRIBUTING.md (support every GPU
+and model, one fast path, no per-user flags) do NOT apply here. This fork serves exactly one setup and may delete everything else.
+
+## The one target
+- Machine: MSI, RTX 5080 16 GB (sm_120), 32 GB RAM, Windows 11, NVMe SSD (KLEVV C910G 2 TB, about 1.5 GB/s sequential).
+- Model: svpak's uncensored Qwen4-35B-A3B, STQ 2.25 bpw, file `C:\LocalAI\bench\basalt-model\Qwen4-35B-A3B-orcarouter-abl-STQ-2.25bpw.basalt` (23.75 GB). Read-only: never edit, move or rewrite it.
+- Used through the "Qwen gate" (C:\LocalAI\qwen-gate.exe) as an OpenAI API at http://127.0.0.1:19090/v1, model "qwen4", for T3 Code / OpenCode agent work: tool calls, vision, long context, no refusals.
+- Today's launch flags (from the live qwen-gate.cfg): `--max-running 1 --max-context 131072 --kv nvfp4 --ple-io direct --drafter mtp --ram-reserve-mib 4096 --reasoning-effort low --vision dynamic --vram-reserve-mib 8400`.
+
+## Main goal: free system RAM
+Stock Basalt keeps most of the experts that do not fit on the card in a pinned host copy (docs say 11.5 to 13.6 GiB of host RAM with
+`--ple-io direct`; the live gate also assumes about 14 GB). With 32 GB total and other AI tools running beside it, that is the cost
+to cut. Success = the same answers at the same or better speed while the Qwen process holds clearly less RAM (target: under 6 GiB
+private/locked, stretch goal lower), and a fast unload that gives back everything.
+Ideas to test, not facts (read the code and measure before trusting any of them): file-mapped experts instead of a pinned copy
+(`--mmap-experts` exists for Flash-Next only, see `src/core/expert_source.cpp`, `src/models/qwen4exp/load/sources.cpp`);
+a small hot-expert cache chosen from the shipped profile (`data/profiles/qwen4exp-40x256.prof`); putting more experts on the
+card by trimming other VRAM (vision tower loaded only on demand, smaller drafter, KV in `--kv-resident` mode); reading cold experts
+from the SSD with direct I/O; a smaller `ram-reserve` handshake with the gate; removing code for every other model and GPU.
+Rule for the RAM claim: measure private working set AND locked/pinned memory (Windows `Get-Process` WorkingSet, PrivateMemorySize64, plus
+the engine's own start log "RAM floor" lines) before and after, same prompt, same context, cold start.
+
+## Hard rules
+1. **Never touch the live setup.** Do not edit, stop, restart or replace anything in `C:\LocalAI` (qwen-gate, its cfg, basalt-engine,
+   bench\basalt, bench\basalt-model) or the "Qwen4 Gate" scheduled task. Read it freely. All builds go to `C:\Projects\basalt-msi\build`.
+2. **Test on a side port** (for example 18080) with `basalt.exe` built from this fork, never on 19090/19095. Only one model-sized process fits in
+   RAM/VRAM at once: check `http://127.0.0.1:19090/gate/status` first. If the live Qwen is loaded, ask the gate to unload it
+   (`POST /gate/unload`; that endpoint is the gate's own documented control) or wait, then run the test, then leave the card free.
+   Never leave a test engine running when you finish.
+3. **Swap into live only with the owner's say-so.** The way: copy the built engine folder to `C:\LocalAI\bench\basalt-msi-<date>`, change
+   `engine=`/args in a copy of `qwen-gate.cfg`, keep `qwen-gate.cfg.basalt-active` as the way back. Propose it; do not do it unasked.
+4. Quality gate before any RAM win counts: greedy outputs identical to the stock v0.7.3 build on the fixed prompt set (see `MSI-WORK\prompts`),
+   tool-call and vision smoke tests pass, no refusal regressions. A change that alters numerics needs a measured KLD/top-1 note.
+5. **No push, no PR, no publish anywhere** (GitHub, HF) without the owner's approval. No amends or force-pushes: new commits only.
+   Plain commit messages in the style `area: what it does`; **no Co-Authored-By or "Generated with" lines**.
+6. Keep measurements and scratch outside the repo, in `C:\Projects\basalt-msi-work` (called MSI-WORK above): baseline numbers, logs, prompt set.
+7. The owner is not technical. Report in plain language: what changed, the RAM number before and after, whether anything got slower. Make the
+   technical calls yourself; ask only for things only the owner can decide (swapping into the live setup, installs, accounts).
+
+## Toolchain state (checked 2026-12-15)
+Present: git, Python 3.12, MSVC cl 14.44 (in C:\SlothMod\tools\msvc, not a normal VS install), Node. **Missing: CUDA 13 toolkit (nvcc), CMake, Ninja.**
+Basalt builds with CUDA 13 + CMake 3.24+ + Ninja + an x64 VS 2022 prompt (docs/building.md, docs/platforms.md#building-on-windows). Installing these
+is the first task and needs the owner's go-ahead (CUDA is a multi-GB install). Until then, work that needs no build: reading the code, designing the
+change, writing the baseline measurement scripts, capturing today's RAM numbers from the stock `basalt.exe` in `C:\LocalAI\bench\basalt` on a side port.
+A prebuilt stock `basalt.exe` (v0.7.3, same source as this tree) is in `C:\LocalAI\bench\basalt\basalt-v0.7.3-windows-x64\bin` and can be used as the A side of A/B tests.
+
+## Orchestration (T3 Code)
+Work in this project is meant to be split across the owner's models, each in its own worktree/thread, one writer per set of files:
+Claude Code and Codex for engine code and review, Antigravity/Gemini and Grok for read-only research and second opinions, and the
+local Qwen4 (via OpenCode, model "This PC (Qwen4)") only for small jobs, since a test engine and the live Qwen cannot both be loaded.
+Suggested split: (a) baseline + measurement harness, (b) RAM design from the code, (c) implementation, (d) quality/parity checks, (e) cleanup of unneeded models/GPUs.
