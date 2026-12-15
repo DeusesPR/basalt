@@ -185,6 +185,9 @@ private:
     using Context::err;
     using Context::n_vocab;
     using Context::grammar_vocab;
+    using Context::loader;
+    bool refill_slots_bulk(basalt::core::ExpertCache& xc, int dev,
+                           const std::vector<std::pair<int32_t, int32_t>>& items, std::string& e);
     basalt::prefill::Prefill sp{};
     void* borrow{};
     uint64_t borrow_bytes{};

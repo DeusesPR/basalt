@@ -4,6 +4,7 @@
 #include "engine.hpp"
 
 #include "basalt/core/host_plan.hpp"
+#include "basalt/core/loader.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -276,6 +277,67 @@ int Engine::init_memory() {
     if (const uint64_t avail = basalt::platform::available_memory(); avail > 0)
         basalt::log::info("basalt serve", "RAM %.2f GiB free", (double) avail / 1073741824.0);
     return 0;
+}
+
+bool Engine::refill_slots_bulk(basalt::core::ExpertCache& xc, int dev,
+                               const std::vector<std::pair<int32_t, int32_t>>& items, std::string& e) {
+    if (items.empty()) return true;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const int actual_dev = dev >= 0 ? dev : 0;
+    std::vector<std::pair<int32_t, int32_t>> file_items;
+    file_items.reserve(items.size());
+    for (const auto& [idx, slot] : items) {
+        const int64_t layer = idx / g.n_expert, ex = idx % g.n_expert;
+        const bool in_ram = srcp != &src || (src.complement_ready() && src.has_resident(layer, ex));
+        if (in_ram) {
+            const uint8_t* b = srcp->blob(layer, ex);
+            const int64_t nb = (int64_t) lay.blob_size(layer, ex);
+            if (b == nullptr || !xc.fill_slot_queued(slot, b, e, nb)) return false;
+        } else {
+            file_items.emplace_back(idx, slot);
+        }
+    }
+    if (file_items.empty()) return true;
+    if (file_items.size() <= 32 || loader == nullptr) {
+        for (const auto& [idx, slot] : file_items) {
+            const int64_t layer = idx / g.n_expert, ex = idx % g.n_expert;
+            const uint8_t* b = srcp->blob(layer, ex);
+            const int64_t nb = (int64_t) lay.blob_size(layer, ex);
+            if (b == nullptr || !xc.fill_slot_queued(slot, b, e, nb)) return false;
+        }
+        return true;
+    }
+    basalt::core::LoadPlan plan;
+    for (const auto& [idx, slot] : file_items) {
+        const int64_t layer = idx / g.n_expert, ex = idx % g.n_expert;
+        uint8_t* dst = xc.device_slot(slot);
+        if (dst == nullptr) {
+            e = "ExpertCache::fill_slot: slot outside the arena";
+            return false;
+        }
+        int fd = -1;
+        uint64_t off = 0;
+        basalt::core::LoadItem it;
+        it.bytes = lay.blob_size(layer, ex);
+        it.dev = dst;
+        it.device = actual_dev;
+        it.count = 0;
+        if (srcp->file_extent(layer, ex, fd, off)) {
+            it.file = plan.file_fd(fd);
+            it.off = off;
+        } else {
+            it.from = srcp->blob(layer, ex);
+            if (it.from == nullptr) {
+                e = "expert blob is not readable";
+                return false;
+            }
+        }
+        plan.add(it);
+    }
+    const bool ok = loader->run(plan, e);
+    loader->release_staging();
+    if (ok) xc.note_filled((int64_t) file_items.size());
+    return ok;
 }
 
 }  // namespace basalt::models::qwen4exp::serve

@@ -37,7 +37,14 @@ int resident_load(Context& context) {
     // streamed during a prompt and copied back after it, so those are kept in RAM too as far as RAM allows.  The
     // bytes are the file's bytes and the placement is the same, so the answers are the plain mmap mode's; the
     // share-of-pinned figure above (which sizes the prompt path) is left as the mmap mode's for the same reason.
-    if (o.resident_cpu_experts) {
+    const uint64_t gpu_held0 = std::min(expert_total_bytes, cache_fill_bytes + peer_only_bytes);
+    const char* keep_comp_env = std::getenv("BASALT_KEEP_COMPLEMENT");
+    const bool keep_comp = keep_comp_env != nullptr && std::atoi(keep_comp_env) != 0;
+    const bool full_gpu_mmap = !keep_comp && o.mmap_experts && gpu_held0 >= expert_total_bytes && stages.empty() && !peer.valid();
+    if (o.resident_cpu_experts && full_gpu_mmap) {
+        basalt::log::info("basalt generate", "RAM floor: all %lld experts fit in VRAM; skipping pinned host cache complement",
+                          (long long) xcache.resident());
+    } else if (o.resident_cpu_experts) {
         // the RAM copy is sized from the available RAM: without a reading the experts would silently stay in the file
         if (basalt::platform::HostMemory hm; !basalt::platform::host_available_memory(hm))
             return fatal_start_error(

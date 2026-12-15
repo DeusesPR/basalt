@@ -150,6 +150,7 @@ int dispatch(Context& context) {
     if (o.serve) {
         // read before the declaration below: inside its initializer `context` names the serve context itself
         const uint64_t window_arena_planned = context.window_arena_planned;
+        basalt::core::Loader* loader_ptr = context.loader;
         basalt::models::qwen4exp::serve::Context context{
             .o = o,
             .ppl_base = ppl_base,
@@ -225,6 +226,7 @@ int dispatch(Context& context) {
             .split_stages = split_stages,
             .tier_spill = tier_spill,
             .report_expert_tiers = report_expert_tiers,
+            .loader = loader_ptr,
         };
         return basalt::models::qwen4exp::serve::run(context);
     }

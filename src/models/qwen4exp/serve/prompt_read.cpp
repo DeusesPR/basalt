@@ -72,13 +72,9 @@ struct Engine::LoanEvents {
 // (split in two halves so a layer split can queue every stage's copies before it waits for any)
 bool PromptRead::refill_issue(PfPart& p, std::string& e, bool assign) {
     const basalt::core::OnDevice on(p.dev);
-    for (const auto& [i, slot] : p.lent) {   // queued, one wait
-        const uint8_t* b = rt_.srcp->blob(i / rt_.g.n_expert, i % rt_.g.n_expert);
-        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_size(i / rt_.g.n_expert, i % rt_.g.n_expert);
-        if (b == nullptr || !(p.cache->fill_slot_queued(slot, b, e, nb)))
-            return false;
-        if (assign) rt_.host_res[(size_t) i] = slot;
-    }
+    if (!rt_.refill_slots_bulk(*p.cache, p.dev, p.lent, e)) return false;
+    if (assign)
+        for (const auto& [i, slot] : p.lent) rt_.host_res[(size_t) i] = slot;
     return true;
 }
 
@@ -293,7 +289,9 @@ uint64_t Engine::read_room_wanted(int64_t tokens) {
     }
     // the held region goes back before a bigger one is taken (lend), so its bytes count as free
     const uint64_t free_now = (uint64_t) free_b + (p.own != nullptr ? p.own_bytes : 0);
-    const uint64_t floor = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + kOwnHeadroom;
+    static constexpr uint64_t kOwnMarginExclusive = 128ull << 20;
+    const uint64_t floor = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) +
+                           (uint64_t) pool_headroom() + kOwnMarginExclusive;
     return own_buffers_fit(free_now, floor, need) ? 0 : floor + need - std::min<uint64_t>(free_now, floor + need);
 }
 
@@ -347,6 +345,25 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             basalt::prefill::Prefill::set_ring_depth(kFullRing);
         }
     }
+    static const bool own_split = basalt::core::exp_flag("own_split", 0) == 1;
+    if (own_split && !beside_ && chunk <= 0 && rt_.stages.empty() && rt_.pf_parts.size() == 1 &&
+        tokens <= 32768 && !rt_.o.reproducible) {
+        PfPart& p0 = rt_.pf_parts[0];
+        const basalt::core::OnDevice on0(p0.dev);
+        size_t fb = 0, tb = 0;
+        if (basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess) {
+            static constexpr uint64_t kOwnMarginExclusive = 128ull << 20;
+            const uint64_t free_now = (uint64_t) fb + (p0.own != nullptr ? p0.own_bytes : 0);
+            const uint64_t floor = ((uint64_t) std::max<int64_t>(0, rt_.o.vram_reserve_mib) << 20) +
+                                   (uint64_t) rt_.pool_headroom() + kOwnMarginExclusive;
+            const int64_t own_cap = engine_local::biggest_chunk(cap, [&](int64_t t) {
+                return own_buffers_fit(free_now, floor, basalt::prefill::Prefill::bytes_needed(rt_.g, *p0.ses, t));
+            });
+            if (own_cap >= 2048) cap = std::min(cap, own_cap);
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
     auto [want_full, head_tok] = serve_loans::one_card_chunks(tokens, cap, !beside_ && rt_.stages.empty(),
                                                            rt_.o.prefill_auto_fit);
     // a chunk the read must have: a split read's, or the one the read this continues had (if it fits)
@@ -386,7 +403,9 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             bool mem_read = false;
             const uint64_t reserve = (uint64_t) std::max<int64_t>(0, rt_.o.vram_reserve_mib) << 20;
             // the headroom the slots' cells and any other allocation need while the read runs
-            const uint64_t own_floor = reserve + rt_.kOwnHeadroom;
+            static constexpr uint64_t kOwnMarginExclusive = 128ull << 20;
+            const uint64_t own_floor = reserve + (beside_ ? rt_.kOwnHeadroom
+                                                          : (uint64_t) rt_.pool_headroom() + kOwnMarginExclusive);
             // a bigger region than the part holds: the held one goes back first, so its bytes count as free below
             // (the prompt path is idle inside `lend`, and `relayout` needs nothing of an earlier layout)
             if (p.own != nullptr && p.own_bytes < need) free_own(p);

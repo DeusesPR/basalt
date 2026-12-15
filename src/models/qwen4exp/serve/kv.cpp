@@ -364,7 +364,7 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) j];
         return peer.valid() && peer.has(j / g.n_expert, j % g.n_expert) ? u * kPeerHeldWeight : u;
     };
-    std::vector<std::pair<int32_t, int32_t>> keep_out;
+    std::vector<std::pair<int32_t, int32_t>> keep_out, to_fill;
     std::string ferr;
     for (const auto& [i, slot] : *sd.evicted) {
         if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
@@ -380,13 +380,16 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
             }
         }
         if (pick < 0) continue;
-        const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
-        if (b == nullptr || !xc.fill_slot_queued(slot, b, ferr,
-                (int64_t) lay.blob_size(layer, pick % g.n_expert))) {
-            e = "elastic KV: refilling the cache failed: " + ferr;
-            return false;
-        }
+        to_fill.emplace_back((int32_t) pick, slot);
         host_res[(size_t) pick] = slot;
+    }
+    if (!refill_slots_bulk(xc, sd.dev, to_fill, ferr)) {
+        for (const auto& [pick, slot] : to_fill) {
+            (void) slot;
+            host_res[(size_t) pick] = basalt::core::kNotResident;
+        }
+        e = "elastic KV: refilling the cache failed: " + ferr;
+        return false;
     }
     sd.evicted->swap(keep_out);
     if (!xc.sync_queued(ferr)) { e = "elastic KV: " + ferr; return false; }

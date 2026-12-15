@@ -72,7 +72,8 @@ int model(Context& context) {
             return 2;
         }
         const auto embed_t0 = std::chrono::steady_clock::now();
-        if (!native_embed.load(o.native_shards, g.n_embd, 248320, o.resident_budget > 0, reads, err)) {
+        const bool embed_in_vram = o.resident_budget > 0 || (o.mmap_experts && !o.resident_cpu_experts);
+        if (!native_embed.load(o.native_shards, g.n_embd, 248320, embed_in_vram, reads, err)) {
             return fatal_start_error(err);
         }
         basalt::core::set_native_embed(&native_embed);

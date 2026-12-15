@@ -160,8 +160,8 @@ int cache_size(Context& context) {
             if (o.prefill_chunk > 0) first_b += (int64_t) serve::kPromptLateBytes;
             if (stages.empty()) {   // one card: it holds the head, and its start captures the solo windows' graphs
                 late_b += (int64_t) (serve::kHistSlots * sizeof(int32_t));   // the penalty history (Engine::init_verify)
-                // the home session's set (Verifier::warm_graphs) and the first slot's (Engine::warm_solo_graphs)
-                late_b += (int64_t) serve::kSoloGraphBytes * (slot0_is_solo ? 2 : 1);
+                // the solo windows' graph set (Verifier::warm_graphs on a solo start, else Engine::warm_solo_graphs on slot 0)
+                late_b += (int64_t) serve::kSoloGraphBytes;
                 // the sampler's sorted rows, which the first request with a long list takes
                 first_b += (int64_t) basalt::kernels::sampler_wide_bytes((int) n_vocab);
             }
@@ -215,8 +215,13 @@ int cache_size(Context& context) {
         // page-locked host memory takes device memory per GiB mapped: a 1 GiB probe gives the rate, applied to what a
         // server locks after this (pin_plan.hpp): the RAM copy of the experts and the checkpoint pool
         if (o.serve) {
+            const char* keep_comp_env = std::getenv("BASALT_KEEP_COMPLEMENT");
+            const bool keep_comp = keep_comp_env != nullptr && std::atoi(keep_comp_env) != 0;
+            const uint64_t room_est = (uint64_t) std::max<int64_t>((int64_t) free_b - base_b, 0);
+            const bool skip_full_comp = !keep_comp && o.mmap_experts && stages.empty() && o.peer_device < 1 &&
+                                        room_est >= expert_total_bytes + (64ull << 20);
             PinFacts pf;
-            pf.experts_in_ram = o.resident_cpu_experts;
+            pf.experts_in_ram = o.resident_cpu_experts && !skip_full_comp;
             pf.pin = o.resident_pin;
             pf.expert_bytes = expert_total_bytes;
             pf.cache_room = (uint64_t) std::max<int64_t>((int64_t) free_b - base_b, 0);

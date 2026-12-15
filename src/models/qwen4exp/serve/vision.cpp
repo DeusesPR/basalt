@@ -308,15 +308,15 @@ void Engine::vis_detach() {
     if (vis_attached_tokens > 0) vis_enc.detach();
     vis_attached_tokens = 0;
     std::string e;
-    for (const auto& [i, slot] : p.lent) {
-        const uint8_t* b = srcp->blob(i / g.n_expert, i % g.n_expert);
-        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_size(i / g.n_expert, i % g.n_expert);
-        if (b == nullptr || !p.cache->fill_slot_queued(slot, b, e, nb)) {
-            basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
-            return;
-        }
-        host_res[(size_t) i] = slot;
+    if (!refill_slots_bulk(*p.cache, p.dev, p.lent, e)) {
+        basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
+        std::string se;
+        (void) p.cache->sync_queued(se);
+        p.lent.clear();
+        res_upload();
+        return;
     }
+    for (const auto& [i, slot] : p.lent) host_res[(size_t) i] = slot;
     if (!p.lent.empty() && !p.cache->sync_queued(e)) {
         basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
         return;

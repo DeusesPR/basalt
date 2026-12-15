@@ -16,6 +16,7 @@
 #include <optional>
 
 namespace basalt::core {
+class Loader;
 class ModelFile;
 class MtpDrafter;
 }  // namespace basalt::core
@@ -119,6 +120,7 @@ struct Context {
     int& split_stages;
     basalt::program::ExpertSpill& tier_spill;
     std::function<void()> report_expert_tiers;
+    basalt::core::Loader* loader = nullptr;
 };
 
 // Serves until QUIT or stdin closes; returns the process exit code.

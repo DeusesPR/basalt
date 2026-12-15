@@ -619,6 +619,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     }
 
     // the last device read queued: the bar reads RAM, and the log says when the cards had their share
+    const bool progress = plan.counted() > 0;
     const auto run_t0 = std::chrono::steady_clock::now();
     std::atomic<size_t> device_left{device_tasks};
     // the bar's label once the cards have their share: the part of the furthest host read taken
@@ -626,13 +627,14 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     std::atomic<size_t> ram_next{device_tasks};   // the next host read of round 0
     size_t host_labelled = 0;   // under card_mu
     auto host_label = [&](size_t ti) {
+        if (!progress) return;
         std::lock_guard<std::mutex> lk(card_mu);
         if (ti < host_labelled) return;
         host_labelled = ti;
         LoadProgress::into(part_of(items[rounds[0][ti].item]));
     };
     auto device_done = [&]() {
-        if (device_tasks == rounds[0].size()) return;   // no RAM reads follow
+        if (!progress || device_tasks == rounds[0].size()) return;   // no RAM reads follow
         host_label(std::min(ram_next.load(), rounds[0].size() - 1));
         basalt::log::info("basalt loader", "the cards' share is read (%.2f GiB in %.1f s); RAM next",
                           (double) device_bytes / 1073741824.0,
@@ -646,17 +648,19 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         ++card_left.back().second;
     }
     auto card_label = [&]() {   // under card_mu
+        if (!progress) return;
         for (const auto& [d, left] : card_left)
             if (left > 0) return LoadProgress::into(LoadProgress::cuda(d));
     };
     auto card_placed = [&](int d) {
+        if (!progress) return;
         std::lock_guard<std::mutex> lk(card_mu);
         for (auto& [c, left] : card_left)
             if (c == d && --left == 0) card_label();
     };
     // each item's destination among the start's shares (place_start announces them): what it counts, it counts there
     std::vector<int> share_of(items.size(), -1);
-    {
+    if (progress) {
         const auto shares = plan.counted_by_target(main_card);
         for (size_t i = 0; i < items.size(); ++i) {
             const std::string target = part_of(items[i]);
@@ -664,7 +668,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                 if (shares[s].first == target) share_of[i] = (int) s;
         }
     }
-    {
+    if (progress) {
         std::vector<std::string> stages;
         for (const auto& [d, left] : card_left) stages.push_back(LoadProgress::cuda(d));
         for (size_t ti = device_tasks; ti < rounds[0].size(); ++ti) {   // then host memory and the named parts, as queued
@@ -804,8 +808,9 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                 pending[s] = true;
                 pending_dev[s] = it.device;
             }
-            LoadProgress::placed(scaled(it.count, t.off + t.len, it.bytes) - scaled(it.count, t.off, it.bytes),
-                                 share_of[t.item]);
+            if (progress)
+                LoadProgress::placed(scaled(it.count, t.off + t.len, it.bytes) - scaled(it.count, t.off, it.bytes),
+                                     share_of[t.item]);
             if (&tasks == &rounds[0] && ti < device_tasks) {
                 card_placed(it.device);
                 if (device_left.fetch_sub(1) == 1) device_done();
