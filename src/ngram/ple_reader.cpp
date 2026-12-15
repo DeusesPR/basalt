@@ -10,9 +10,11 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <filesystem>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -40,13 +42,14 @@ constexpr uint32_t WAYS = 8;
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
 constexpr double COLLECT_SPIN_US = 2000;   // how long `collect` spins before it sleeps on the condition variable
 
-/// Set-associative row cache: 8 ways per set, round-robin replacement inside a set. Bounded by construction.
+/// Set-associative row cache: 8 ways per set, 2-bit Clock replacement inside a set. Bounded by construction.
 struct RowCache {
     uint64_t sets = 0;
     uint32_t rb = ROW_BYTES;        // bytes per row
     std::vector<uint32_t> keys;     // sets * WAYS
     std::vector<uint8_t> data;      // sets * WAYS * rb
     std::vector<uint8_t> next;      // per-set replacement pointer
+    mutable std::vector<uint8_t> ref; // per-way 2-bit saturating usage counter (0..3)
     uint64_t used = 0;
 
     void init(uint64_t rows, uint32_t row_bytes = ROW_BYTES) {
@@ -55,6 +58,7 @@ struct RowCache {
         keys.assign(sets * WAYS, EMPTY);
         data.assign(sets * WAYS * rb, 0);
         next.assign(sets, 0);
+        ref.assign(sets * WAYS, 0);
         used = 0;
     }
     static uint64_t mix(uint32_t r) {
@@ -64,20 +68,38 @@ struct RowCache {
     const uint8_t* find(uint32_t row) const {
         if (sets == 0) return nullptr;
         const uint64_t s = mix(row) % sets;
-        for (uint32_t w = 0; w < WAYS; ++w)
-            if (keys[s * WAYS + w] == row) return &data[(s * WAYS + w) * rb];
+        for (uint32_t w = 0; w < WAYS; ++w) {
+            const size_t idx = s * WAYS + w;
+            if (keys[idx] == row) {
+                if (ref[idx] < 3) ++ref[idx];
+                return &data[idx * rb];
+            }
+        }
         return nullptr;
     }
     void insert(uint32_t row, const uint8_t* bytes) {
         if (sets == 0) return;
         const uint64_t s = mix(row) % sets;
-        for (uint32_t w = 0; w < WAYS; ++w)
-            if (keys[s * WAYS + w] == row) return;
-        const uint32_t w = next[s];
+        for (uint32_t w = 0; w < WAYS; ++w) {
+            const size_t idx = s * WAYS + w;
+            if (keys[idx] == row) {
+                if (ref[idx] < 3) ++ref[idx];
+                return;
+            }
+        }
+        uint32_t w = next[s] % WAYS;
+        for (uint32_t step = 0; step < WAYS * 4; ++step) {
+            const size_t idx = s * WAYS + w;
+            if (keys[idx] == EMPTY || ref[idx] == 0) break;
+            --ref[idx];
+            w = (w + 1) % WAYS;
+        }
         next[s] = (uint8_t) ((w + 1) % WAYS);
-        if (keys[s * WAYS + w] == EMPTY) ++used;
-        keys[s * WAYS + w] = row;
-        std::memcpy(&data[(s * WAYS + w) * rb], bytes, rb);
+        const size_t victim = s * WAYS + w;
+        if (keys[victim] == EMPTY) ++used;
+        keys[victim] = row;
+        ref[victim] = 1;
+        std::memcpy(&data[victim * rb], bytes, rb);
     }
 };
 
@@ -125,6 +147,7 @@ struct PleReader::Impl {
     std::unordered_map<uint32_t, TicketState> tickets;
     uint32_t next_ticket = 1;
     RowCache cache;
+    bool cache_insert_on = true;
     ReaderStats stats;
     size_t ring_pos = 0;
     double delay_us = 0;
@@ -288,7 +311,7 @@ struct PleReader::Impl {
         }
         for (const Use& u : j.uses) {
             std::memcpy(u.dst, buf + u.in_page, u.bytes);
-            if (u.bytes == row_bytes) cache.insert(u.row, buf + u.in_page);
+            if (u.bytes == row_bytes && cache_insert_on) cache.insert(u.row, buf + u.in_page);
         }
         auto it = tickets.find(j.ticket);
         if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
@@ -703,7 +726,8 @@ bool PleReader::collect(Ticket t, std::string& err) {
         m.tickets.erase(it);
         return false;
     }
-    for (const auto& [row, dst] : it->second.split) m.cache.insert(row, dst);
+    if (m.cache_insert_on)
+        for (const auto& [row, dst] : it->second.split) m.cache.insert(row, dst);
     m.stats.wait_us += now_us() - start;
     m.tickets.erase(it);
     return true;
@@ -750,5 +774,163 @@ void PleReader::reset_stats() {
 }
 uint64_t PleReader::cache_capacity() const { return impl_->cache.sets * WAYS; }
 uint64_t PleReader::cache_size() const { return impl_->cache.used; }
+
+void PleReader::set_cache_insert(bool enabled) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->cache_insert_on = enabled;
+}
+
+namespace {
+struct PleCacheFileHeader {
+    uint64_t magic = 0x31454C50544C5342ULL;   // "BSLTPLE1"
+    uint64_t model_file_size = 0;
+    uint64_t table_offset = 0;
+    uint64_t n_rows = 0;
+    uint64_t sets = 0;
+    uint32_t ways = WAYS;
+    uint32_t row_bytes = 0;
+    uint64_t checksum = 0;
+};
+
+uint64_t fnv1a_span(uint64_t h, const void* p, size_t n) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= b[i];
+        h *= 0x100000001B3ULL;
+    }
+    return h;
+}
+}  // namespace
+
+bool PleReader::save_cache(const std::string& path, std::string& err) {
+    Impl& m = *impl_;
+    PleCacheFileHeader hdr;
+    std::vector<uint32_t> keys;
+    std::vector<uint8_t> data, next, ref;
+    {
+        std::lock_guard<std::mutex> lk(m.mu);
+        if (!m.file.is_open() || m.cache.sets == 0 || m.cache.used == 0) return true;
+        hdr.model_file_size = m.file.size();
+        hdr.table_offset = m.table_offset;
+        hdr.n_rows = m.n_rows;
+        hdr.sets = m.cache.sets;
+        hdr.ways = WAYS;
+        hdr.row_bytes = m.cache.rb;
+        keys = m.cache.keys;
+        data = m.cache.data;
+        next = m.cache.next;
+        ref = m.cache.ref;
+    }
+    uint64_t h = 0xCBF29CE484222325ULL;
+    h = fnv1a_span(h, keys.data(), keys.size() * sizeof(uint32_t));
+    h = fnv1a_span(h, data.data(), data.size());
+    h = fnv1a_span(h, next.data(), next.size());
+    h = fnv1a_span(h, ref.data(), ref.size());
+    hdr.checksum = h;
+
+    std::error_code ec;
+    const std::filesystem::path dst(path);
+    if (dst.has_parent_path()) std::filesystem::create_directories(dst.parent_path(), ec);
+    const std::string tmp = path + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (f == nullptr) { err = "cannot open " + tmp + " for writing"; return false; }
+    const bool ok = std::fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
+                    std::fwrite(keys.data(), sizeof(uint32_t), keys.size(), f) == keys.size() &&
+                    std::fwrite(data.data(), 1, data.size(), f) == data.size() &&
+                    std::fwrite(next.data(), 1, next.size(), f) == next.size() &&
+                    std::fwrite(ref.data(), 1, ref.size(), f) == ref.size() &&
+                    std::fflush(f) == 0;
+    std::fclose(f);
+    if (!ok) {
+        std::filesystem::remove(tmp, ec);
+        err = "failed writing " + tmp;
+        return false;
+    }
+    if (!platform::rename_replace(tmp, path)) {
+        std::filesystem::remove(tmp, ec);
+        err = "failed renaming " + tmp + " to " + path;
+        return false;
+    }
+    return true;
+}
+
+bool PleReader::load_cache(const std::string& path, std::string& err) {
+    Impl& m = *impl_;
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) return false;
+    PleCacheFileHeader hdr;
+    if (std::fread(&hdr, sizeof(hdr), 1, f) != 1) {
+        std::fclose(f);
+        err = "truncated header";
+        return false;
+    }
+    uint64_t expect_fsize = 0, expect_off = 0, expect_rows = 0, expect_sets = 0;
+    uint32_t expect_rb = 0;
+    {
+        std::lock_guard<std::mutex> lk(m.mu);
+        if (!m.file.is_open() || m.cache.sets == 0) { std::fclose(f); return false; }
+        expect_fsize = m.file.size();
+        expect_off = m.table_offset;
+        expect_rows = m.n_rows;
+        expect_sets = m.cache.sets;
+        expect_rb = m.cache.rb;
+    }
+    if (hdr.magic != 0x31454C50544C5342ULL || hdr.model_file_size != expect_fsize ||
+        hdr.table_offset != expect_off || hdr.n_rows != expect_rows || hdr.sets != expect_sets ||
+        hdr.ways != WAYS || hdr.row_bytes != expect_rb) {
+        std::fclose(f);
+        err = "cache metadata mismatch";
+        return false;
+    }
+    const size_t n_ways = (size_t) expect_sets * WAYS;
+    std::vector<uint32_t> keys(n_ways);
+    std::vector<uint8_t> data(n_ways * expect_rb), next((size_t) expect_sets), ref(n_ways);
+    int tail = EOF;
+    const bool read_ok = std::fread(keys.data(), sizeof(uint32_t), keys.size(), f) == keys.size() &&
+                         std::fread(data.data(), 1, data.size(), f) == data.size() &&
+                         std::fread(next.data(), 1, next.size(), f) == next.size() &&
+                         std::fread(ref.data(), 1, ref.size(), f) == ref.size() &&
+                         (tail = std::fgetc(f)) == EOF;
+    std::fclose(f);
+    if (!read_ok) { err = "truncated or oversized cache payload"; return false; }
+
+    uint64_t h = 0xCBF29CE484222325ULL;
+    h = fnv1a_span(h, keys.data(), keys.size() * sizeof(uint32_t));
+    h = fnv1a_span(h, data.data(), data.size());
+    h = fnv1a_span(h, next.data(), next.size());
+    h = fnv1a_span(h, ref.data(), ref.size());
+    if (h != hdr.checksum) { err = "cache checksum mismatch"; return false; }
+
+    uint64_t used = 0;
+    for (uint64_t s = 0; s < expect_sets; ++s) {
+        next[(size_t) s] %= WAYS;
+        for (uint32_t w = 0; w < WAYS; ++w) {
+            const size_t idx = (size_t) s * WAYS + w;
+            const uint32_t k = keys[idx];
+            if (k == EMPTY) {
+                ref[idx] = 0;
+                continue;
+            }
+            if (k >= expect_rows || (RowCache::mix(k) % expect_sets) != s) {
+                err = "invalid row key in cache";
+                return false;
+            }
+            for (uint32_t w2 = 0; w2 < w; ++w2)
+                if (keys[(size_t) s * WAYS + w2] == k) { err = "duplicate key in set"; return false; }
+            if (ref[idx] > 3) ref[idx] = 3;
+            ++used;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(m.mu);
+        if (m.cache.sets != expect_sets || m.cache.rb != expect_rb) return false;
+        m.cache.keys = std::move(keys);
+        m.cache.data = std::move(data);
+        m.cache.next = std::move(next);
+        m.cache.ref = std::move(ref);
+        m.cache.used = used;
+    }
+    return true;
+}
 
 }  // namespace basalt::ngram
