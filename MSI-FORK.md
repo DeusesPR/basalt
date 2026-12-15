@@ -56,13 +56,21 @@ Suggested split: (a) baseline + measurement harness, (b) RAM design from the cod
 - Toolchain: built without admin rights, see C:\Projects\tools (buildenv.cmd, configure.cmd, build.cmd). CUDA 13.5 from NVIDIA's
   redist zips, cmake/ninja from pip, the portable MSVC reached through C:\Projects\tools\vs (nvcc refuses it otherwise:
   "Host compiler targets unsupported OS"). Fork venv: .venv (requirements.txt). Built output: bin\.
-- Live since 2026-12-15 01:35 (owner asked for autonomous work and a proper setup): C:\LocalAI\bench\basalt-msi-20261215 via
-  C:\LocalAI\basalt-engine\basalt-engine-msi.exe, args = the old ones + `--resident-budget-gib 1`, `--max-context 262144`;
-  need_free_ram_mib 7000. Way back: C:\LocalAI\SWITCH-BACK-TO-STOCK-BASALT.cmd (qwen-gate.cfg.before-msi).
-- Results (C:\Projects\basalt-msi-work\logs, scripts\compare.py): stock holds 12-13 GiB (8.8 locked experts + 3.7 private);
+- Live since 2026-12-15 08:40 ("msi2", owner delegated the call to me plus a four-model council, see
+  C:\Projects\basalt-msi-work\council): C:\LocalAI\bench\basalt-msi-20261215-2 via basalt-engine-msi2.exe, args = msi1 with
+  `--vram-reserve-mib 1000` (was 8400), gate vram_ceiling_mib 15200, yield_extra_vram_mib 1500. Way back:
+  C:\LocalAI\SWITCH-BACK-TO-MSI1.cmd (qwen-gate.cfg.before-msi2). msi1 (01:35-08:40) was reserve 8400, 36% of experts on the card.
+- msi2 results: all 10240 experts on the card (zero-doorbell graph), code/reason decode ~2x (write_code 201 -> 491, reason
+  381 -> 586), 134k prompt 22.0 s -> 13.7 s, decode after it 114 -> 227-282 tok/s; 249,865-token prompt keeps 10240/10240 slots
+  at reserve 1000 (1500 evicts 294 at 232k, decode 179 vs 236). Load 27-36 s -> 15-20 s: the loader read the mapped pack
+  unbuffered, which NTFS serializes (queue depth 1); cached reads load the cards' share in 6 s (commit f52eb0b6b), and the
+  start-up warm-up is capped at 4096 tokens (b52fa7769). Outputs identical to msi1/stock-at-100% on the fixed prompts.
+- RAM results (msi1, still true for msi2; C:\Projects\basalt-msi-work\logs, scripts\compare.py): stock holds 12-13 GiB (8.8 locked experts + 3.7 private);
   live holds about 4 GiB that cannot be reclaimed (1.2 locked + 2.8 private) plus reclaimable file cache. With a 10 GiB RAM
   hog stock stopped every request (RAM guard); the fork kept answering at 85-95% speed. Speed otherwise within run-to-run
   noise (which is large: use medians and back-to-back runs). 134,545-token prompt at 262144 context: read in 21 s.
 - Stock is not deterministic run to run on open-ended greedy prompts (see BASELINE-SUMMARY.md); gate on the stable ones.
-- Next ideas: the remaining 2.8 GiB private (0.5 token embedding pinned copy, 0.6 checkpoint pool, ~1.6 CUDA/driver);
-  the speed lever is VRAM (--vram-reserve-mib 8400 keeps only 36% of experts on the card) - the owner's call (card sharing).
+- Next ideas (council, untested): token embedding to VRAM (-0.5 GiB RAM), --checkpoint-pool-mib 384 (-0.25 GiB pinned),
+  the first requests after a load run ~40% slower (cold), a real TTS handoff with the gate instead of the idle unload, and only
+  if quality is the complaint: a new STQ encode from the abliterated BF16 with experts <= ~9.3 GiB (Colab), never an up-quant of
+  this pack.
