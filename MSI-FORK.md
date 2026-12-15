@@ -51,3 +51,18 @@ Work in this project is meant to be split across the owner's models, each in its
 Claude Code and Codex for engine code and review, Antigravity/Gemini and Grok for read-only research and second opinions, and the
 local Qwen4 (via OpenCode, model "This PC (Qwen4)") only for small jobs, since a test engine and the live Qwen cannot both be loaded.
 Suggested split: (a) baseline + measurement harness, (b) RAM design from the code, (c) implementation, (d) quality/parity checks, (e) cleanup of unneeded models/GPUs.
+
+## Status (2026-12-15)
+- Toolchain: built without admin rights, see C:\Projects\tools (buildenv.cmd, configure.cmd, build.cmd). CUDA 13.5 from NVIDIA's
+  redist zips, cmake/ninja from pip, the portable MSVC reached through C:\Projects\tools\vs (nvcc refuses it otherwise:
+  "Host compiler targets unsupported OS"). Fork venv: .venv (requirements.txt). Built output: bin\.
+- Live since 2026-12-15 01:35 (owner asked for autonomous work and a proper setup): C:\LocalAI\bench\basalt-msi-20261215 via
+  C:\LocalAI\basalt-engine\basalt-engine-msi.exe, args = the old ones + `--resident-budget-gib 1`, `--max-context 262144`;
+  need_free_ram_mib 7000. Way back: C:\LocalAI\SWITCH-BACK-TO-STOCK-BASALT.cmd (qwen-gate.cfg.before-msi).
+- Results (C:\Projects\basalt-msi-work\logs, scripts\compare.py): stock holds 12-13 GiB (8.8 locked experts + 3.7 private);
+  live holds about 4 GiB that cannot be reclaimed (1.2 locked + 2.8 private) plus reclaimable file cache. With a 10 GiB RAM
+  hog stock stopped every request (RAM guard); the fork kept answering at 85-95% speed. Speed otherwise within run-to-run
+  noise (which is large: use medians and back-to-back runs). 134,545-token prompt at 262144 context: read in 21 s.
+- Stock is not deterministic run to run on open-ended greedy prompts (see BASELINE-SUMMARY.md); gate on the stable ones.
+- Next ideas: the remaining 2.8 GiB private (0.5 token embedding pinned copy, 0.6 checkpoint pool, ~1.6 CUDA/driver);
+  the speed lever is VRAM (--vram-reserve-mib 8400 keeps only 36% of experts on the card) - the owner's call (card sharing).
