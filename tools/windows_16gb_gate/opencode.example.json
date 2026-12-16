@@ -12,6 +12,7 @@
         "qwen4": {
           "name": "Qwen4 35B Unbound 1.4 Uncensored (local)",
           "reasoning": true,
+          "options": { "reasoningEffort": "medium" },
           "tool_call": true,
           "attachment": true,
           "limit": {
