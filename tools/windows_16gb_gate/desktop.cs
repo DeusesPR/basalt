@@ -259,7 +259,7 @@ partial class QwenGate
         return "shared";
     }
 
-    void ColdStart(bool force)
+    void ColdStart(bool force, bool conserve)
     {
         GpuSample gpu = SampleGpuFast(cfg.Smi);
         if (!force && gpu.Ok && cfg.BusyLoadPercent > 0 && gpu.LoadPercent >= cfg.BusyLoadPercent)
@@ -270,6 +270,7 @@ partial class QwenGate
         }
         int ram = AvailRamMiB();
         string mode = SelectMode(cfg, ram, gpu, force);
+        if (conserve) mode = "shared";
         lock (mu) { desktopMode = mode; }
         DesktopState("loading", "loading Qwen4 (" + mode + "), free RAM " + ram + " MiB, VRAM " + gpu.FreeMiB + " MiB");
         Stopwatch timer = Stopwatch.StartNew();
@@ -335,8 +336,20 @@ partial class QwenGate
         {
             try
             {
+                bool conserve = false;
                 if (state == "stopping") DrainDesktop("complete earlier unload");
                 if (state == "ready" && !RouterAlive()) ReleaseRouter();
+                // Memory can fall while a long reply is running. Avoid handing the next request
+                // to an engine that would reject it after sending the SSE response headers.
+                if (state == "ready" && AvailRamMiB() < cfg.YieldMinRamMiB)
+                {
+                    lock (mu)
+                    {
+                        if (inflight > 1) return new BusyException("Low available memory during another request. Retry shortly.");
+                    }
+                    DrainDesktop("low available RAM before a new request");
+                    conserve = true;
+                }
                 if (state == "ready" && desktopParked)
                 {
                     GpuSample gpu = ReadGpu(cfg.Smi);
@@ -360,7 +373,7 @@ partial class QwenGate
                         }
                     }
                 }
-                if (state == "off") ColdStart(force);
+                if (state == "off") ColdStart(force, conserve);
                 busyStreak = lowVramTicks = 0;
                 return null;
             }
