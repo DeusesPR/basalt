@@ -78,9 +78,11 @@ int model(Context& context) {
         }
         basalt::core::set_native_embed(&native_embed);
         basalt::log::info("basalt generate", "%s %s (largest blob %.2f MB), token embedding "
-                             "%s in mapped host memory (%.0f MiB, %.1f s), its first %lld rows in VRAM (%.1f MiB)",
+                             "%s %s (%.0f MiB, %.1f s), its first %lld rows in VRAM (%.1f MiB)",
                      o.model.c_str(), g.dense() ? "dense, no experts" : "experts", (double) basalt::kernels::cpu::expert_layout().max_blob / 1e6,
-                     basalt::ggml_type_name((uint32_t) native_embed.type()), (double) native_embed.bytes() / 1048576.0,
+                     basalt::ggml_type_name((uint32_t) native_embed.type()),
+                     embed_in_vram ? "in VRAM" : "in mapped host memory",
+                     (double) native_embed.bytes() / 1048576.0,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - embed_t0).count(),
                      (long long) native_embed.hot_rows(), (double) native_embed.hot_bytes() / 1048576.0);
     }

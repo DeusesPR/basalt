@@ -602,6 +602,14 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         return x.off + a.off < y.off + b.off;
     });
     const size_t device_tasks = rounds[0].size();
+    if (file_order && host_reads.size() > early_ram) {
+        std::stable_sort(host_reads.begin() + (std::ptrdiff_t) early_ram, host_reads.end(), [&](const Task& a, const Task& b) {
+            const LoadItem& x = items[a.item];
+            const LoadItem& y = items[b.item];
+            if (x.file != y.file) return x.file < y.file;
+            return x.off + a.off < y.off + b.off;
+        });
+    }
     rounds[0].insert(rounds[0].end(), host_reads.begin(), host_reads.end());
     const int n_workers = (int) std::min<size_t>((size_t) m.threads, std::max(rounds[0].size(), rounds[1].size()));
     if (!m.staging(n_workers, round_up(piece), out_piece > 0 ? round_up(out_piece) + kAlign : 0, any_dev, err)) return false;
@@ -770,7 +778,9 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
             } else if (it.host != nullptr) {
                 uint8_t* dst = it.host + out_off;
                 const FileHandle& f = *handles[(size_t) it.file];
-                if (it.conv == Conv::Copy && pos % kAlign == 0 && (uintptr_t) dst % kAlign == 0 && t.len % kAlign == 0) {
+                if (it.conv == Conv::Copy &&
+                    ((f.direct < 0 && f.buffered >= 0) ||
+                     (pos % kAlign == 0 && (uintptr_t) dst % kAlign == 0 && t.len % kAlign == 0))) {
                     if (!read_direct(f, dst, pos, t.len, m.buffered_bytes)) { fail("short read at file offset " + std::to_string(pos)); break; }
                 } else {
                     const int s = take_slot();

@@ -1,17 +1,15 @@
-// basalt-engine-msi4: high-speed, persistence-preserving adapter between qwen-gate and Basalt (MSI4).
-// Improvements over basalt-engine-msi3:
-//   1. Direct nvml.dll VRAM check (<1 ms) instead of spawning nvidia-smi.exe, plus respects --n-cpu-moe on shared-GPU reloads.
-//   2. Launches Python's `serve.server --lazy` directly (skipping the redundant parent basalt.exe wrapper process) and keeps
-//      the lightweight router warm at 0 MiB VRAM across unloads for ~5s warm reloads (0.0s Python/flag-probe startup tax).
-//   3. Pipe-linked `--guard` buddy catches qwen-gate's TerminateProcess unload in <1 ms and posts graceful `POST /unload`
-//      so Basalt executes `QUIT`, flushes active OpenCode conversations (stale=1) and ple_row_cache.bin to NVMe, and exits
-//      cleanly freeing all 15.5 GiB VRAM.
-//   4. Waits briefly on startup so qwen-gate's `tie()` attaches us to qwen-gate's Windows Job Object first; all children
-//      inherit qwen-gate's Job Object and vanish automatically if qwen-gate stops or rolls back.
-//   5. 50 ms health polling (down from 500 ms).
+// basalt-engine-msi4: race-free, adaptive-VRAM/RAM persistence adapter between qwen-gate and Basalt.
+// Council-hardened improvements:
+//   1. Named lifecycle Mutex (Local\basalt-msi4-life-<innerPort>) serializes --guard graceful /unload + VRAM/RAM release
+//      against any new wrapper startup, measuring FreeVramMiB/FreeRamMiB strictly AFTER any prior unload completes.
+//   2. State file stores pid|cfgSig|startTicksUtc (SameRouter verification) so a recycled PID after reboot is never killed.
+//   3. Supports fractional --resident-budget-gib (e.g. 8.75 GiB via InvariantCulture) so ~420+ lendable slots stay pinned
+//      in DDR5 RAM for 0-ms async loan return on short/medium turns, with 2-band hysteresis at 9.6 GiB free RAM.
+//   4. Smooth 432 MiB/layer NVFP4 VRAM sharing ramp, TCP half-close Shutdown(Send), and 3-miss /health tolerance.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
 using System.Net;
@@ -46,6 +44,40 @@ class BasaltEngineMsi4
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool GlobalMemoryStatusEx(ref MemoryStatusEx lpBuffer);
 
     static void Log(string s) { Console.Error.WriteLine("[basalt-engine-msi4] " + s); Console.Error.Flush(); }
+
+    static Mutex LifeMutex(int innerPort)
+    {
+        return new Mutex(false, @"Local\basalt-msi4-life-" + innerPort);
+    }
+
+    static bool TakeMutex(Mutex m, int timeoutMs)
+    {
+        try { return m.WaitOne(timeoutMs); }
+        catch (AbandonedMutexException) { return true; }
+        catch { return false; }
+    }
+
+    static long ProcessStartTicks(int pid)
+    {
+        if (pid <= 0) return 0;
+        try
+        {
+            using (Process p = Process.GetProcessById(pid))
+            {
+                if (p.HasExited) return 0;
+                return p.StartTime.ToUniversalTime().Ticks;
+            }
+        }
+        catch { return 0; }
+    }
+
+    static bool SameRouter(int pid, long expectedTicks)
+    {
+        if (pid <= 0) return false;
+        long actual = ProcessStartTicks(pid);
+        if (actual == 0) return false;
+        return expectedTicks == 0 || actual == expectedTicks;
+    }
 
     static int FreeRamMiB()
     {
@@ -84,7 +116,7 @@ class BasaltEngineMsi4
             {
                 string o = p.StandardOutput.ReadToEnd();
                 p.WaitForExit(5000);
-                return int.Parse(o.Trim().Split('\n')[0].Trim());
+                return int.Parse(o.Trim().Split('\n')[0].Trim(), CultureInfo.InvariantCulture);
             }
         }
         catch { return -1; }
@@ -132,11 +164,22 @@ class BasaltEngineMsi4
     {
         modelLoaded = false;
         string body;
-        int code = HttpJson("GET", "http://127.0.0.1:" + port + "/health", null, 2000, out body);
+        int code = HttpJson("GET", "http://127.0.0.1:" + port + "/health", null, 2500, out body);
         if (code != 200) return false;
         string compact = body.Replace(" ", "");
         modelLoaded = compact.Contains("\"loaded\":true");
         return true;
+    }
+
+    static void WaitHealthUnloaded(int inner, int maxMs)
+    {
+        Stopwatch sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < maxMs)
+        {
+            bool loaded;
+            if (!RouterUp(inner, out loaded) || !loaded) return;
+            Thread.Sleep(50);
+        }
     }
 
     static string ShortHash(string s)
@@ -155,16 +198,23 @@ class BasaltEngineMsi4
         return Path.Combine(Path.GetTempPath(), "basalt-msi4-lazy-" + innerPort + ".state");
     }
 
-    static bool PidAlive(int pid)
+    static void ReadStateFile(string sf, out int pid, out string sig, out long startTicks)
     {
-        if (pid <= 0) return false;
-        try { Process p = Process.GetProcessById(pid); return !p.HasExited; }
-        catch { return false; }
+        pid = -1; sig = ""; startTicks = 0;
+        if (!File.Exists(sf)) return;
+        try
+        {
+            string[] parts = File.ReadAllText(sf).Trim().Split('|');
+            if (parts.Length >= 1) int.TryParse(parts[0], out pid);
+            if (parts.Length >= 2) sig = parts[1];
+            if (parts.Length >= 3) long.TryParse(parts[2], out startTicks);
+        }
+        catch { }
     }
 
-    static void KillTree(int pid)
+    static void KillTree(int pid, long expectedTicks)
     {
-        if (pid <= 0) return;
+        if (!SameRouter(pid, expectedTicks)) return;
         try
         {
             ProcessStartInfo psi = new ProcessStartInfo("taskkill.exe", "/PID " + pid + " /T /F");
@@ -177,11 +227,19 @@ class BasaltEngineMsi4
 
     static int RunGuard(string[] args)
     {
-        // args: --guard <innerPort> <pipeHandle> <lazyPid> <logPath>
+        // args: --guard <innerPort> <pipeHandle> <lazyPid> <lazyStartTicks> [logPath]
         int inner = int.Parse(args[1]);
         string pipeHandle = args[2];
         int lazyPid = int.Parse(args[3]);
-        string logPath = args.Length > 4 ? args[4] : "";
+        long lazyTicks = 0;
+        string logPath = "";
+        if (args.Length >= 5)
+        {
+            if (!long.TryParse(args[4], out lazyTicks))
+                logPath = args[4];
+            else if (args.Length >= 6)
+                logPath = args[5];
+        }
         try
         {
             using (AnonymousPipeClientStream pipe = new AnonymousPipeClientStream(PipeDirection.In, pipeHandle))
@@ -191,23 +249,37 @@ class BasaltEngineMsi4
         }
         catch { }
 
-        // Parent basalt-engine-msi4 exited (e.g. qwen-gate unload). Trigger graceful POST /unload so Basalt flushes conversations + PLE cache!
         Stopwatch sw = Stopwatch.StartNew();
         string resp = "";
         int code = -1;
-        for (int attempt = 0; attempt < 30; attempt++)
+        using (Mutex life = LifeMutex(inner))
         {
-            code = HttpJson("POST", "http://127.0.0.1:" + inner + "/unload", "{}", 120000, out resp);
-            if (code == 200) break;
-            if (code == 409) { Thread.Sleep(250); continue; } // active stream still tearing down
-            break;
+            bool own = TakeMutex(life, 300000);
+            try
+            {
+                Stopwatch rsw = Stopwatch.StartNew();
+                while (true)
+                {
+                    code = HttpJson("POST", "http://127.0.0.1:" + inner + "/unload", "{}", 180000, out resp);
+                    if (code == 200) break;
+                    if (code == 409 && rsw.ElapsedMilliseconds < 120000) { Thread.Sleep(250); continue; }
+                    break;
+                }
+                if (code == 200)
+                {
+                    WaitHealthUnloaded(inner, 15000);
+                }
+                else if (SameRouter(lazyPid, lazyTicks))
+                {
+                    KillTree(lazyPid, lazyTicks);
+                }
+            }
+            finally
+            {
+                if (own) { try { life.ReleaseMutex(); } catch { } }
+            }
         }
         sw.Stop();
-        if (code != 200 && PidAlive(lazyPid))
-        {
-            // Fallback safety: if router didn't respond 200 to /unload, kill the lazy router tree so VRAM is never stranded.
-            KillTree(lazyPid);
-        }
         if (!string.IsNullOrEmpty(logPath))
         {
             try
@@ -224,29 +296,41 @@ class BasaltEngineMsi4
     static int RunShutdown(int port)
     {
         int inner = port + 1;
-        string body;
-        HttpJson("POST", "http://127.0.0.1:" + inner + "/unload", "{}", 60000, out body);
-        string sf = StateFile(inner);
-        if (File.Exists(sf))
+        using (Mutex life = LifeMutex(inner))
         {
+            bool own = TakeMutex(life, 120000);
             try
             {
-                string[] parts = File.ReadAllText(sf).Trim().Split('|');
-                int pid;
-                if (parts.Length > 0 && int.TryParse(parts[0], out pid)) KillTree(pid);
-                File.Delete(sf);
+                string body;
+                HttpJson("POST", "http://127.0.0.1:" + inner + "/unload", "{}", 120000, out body);
+                string sf = StateFile(inner);
+                int pid; string sig; long ticks;
+                ReadStateFile(sf, out pid, out sig, out ticks);
+                if (pid > 0) KillTree(pid, ticks);
+                try { if (File.Exists(sf)) File.Delete(sf); } catch { }
             }
-            catch { }
+            finally
+            {
+                if (own) { try { life.ReleaseMutex(); } catch { } }
+            }
         }
         return 0;
     }
 
-    static void Pump(Stream from, Stream to, TcpClient a, TcpClient b)
+    static void PumpHalf(Stream from, Stream to, Socket dstSock)
     {
         byte[] buf = new byte[65536];
-        try { int n; while ((n = from.Read(buf, 0, buf.Length)) > 0) { to.Write(buf, 0, n); to.Flush(); } } catch { }
-        try { a.Close(); } catch { }
-        try { b.Close(); } catch { }
+        try
+        {
+            int n;
+            while ((n = from.Read(buf, 0, buf.Length)) > 0)
+            {
+                to.Write(buf, 0, n);
+                to.Flush();
+            }
+        }
+        catch { }
+        try { dstSock.Shutdown(SocketShutdown.Send); } catch { }
     }
 
     static void Forward(object o)
@@ -255,9 +339,22 @@ class BasaltEngineMsi4
         TcpClient s = new TcpClient();
         try { s.NoDelay = true; c.NoDelay = true; s.Connect(IPAddress.Loopback, target); }
         catch { try { c.Close(); } catch { } return; }
-        NetworkStream cs = c.GetStream(), ss = s.GetStream();
-        Thread t = new Thread(delegate() { Pump(cs, ss, c, s); }); t.IsBackground = true; t.Start();
-        Pump(ss, cs, c, s);
+        try
+        {
+            NetworkStream cs = c.GetStream(), ss = s.GetStream();
+            Socket cSock = c.Client, sSock = s.Client;
+            Thread t = new Thread(delegate() { PumpHalf(cs, ss, sSock); });
+            t.IsBackground = true;
+            t.Start();
+            PumpHalf(ss, cs, cSock);
+            t.Join(5000);
+        }
+        catch { }
+        finally
+        {
+            try { c.Close(); } catch { }
+            try { s.Close(); } catch { }
+        }
     }
 
     static void DumpRecentEngineLog()
@@ -291,9 +388,7 @@ class BasaltEngineMsi4
         if (args.Length >= 4 && args[0] == "--guard") return RunGuard(args);
         if (args.Length >= 2 && args[0] == "--shutdown") return RunShutdown(int.Parse(args[1]));
 
-        // Give qwen-gate.exe's `tie(cmd.Process.Pid)` (called right after cmd.Start()) time to attach us to its Job Object
-        // before we spawn any child processes, so all children automatically belong to qwen-gate's lifetime Job Object.
-        Thread.Sleep(30);
+        Thread.Sleep(25);
 
         string model = null, host = "127.0.0.1", alias = "qwen4";
         int port = 19095, cpuMoeLayers = 0;
@@ -314,174 +409,164 @@ class BasaltEngineMsi4
         if (string.IsNullOrEmpty(dir)) dir = @"C:\LocalAI\bench\basalt-msi-20261215-4";
         string logDir = Environment.GetEnvironmentVariable("BASALT_LOG_DIR");
         if (string.IsNullOrEmpty(logDir))
-        {
             logDir = Directory.Exists(@"C:\LocalAI\logs") ? @"C:\LocalAI\logs" : Path.GetTempPath();
-        }
         int inner = port + 1;
 
-        // Dynamic GPU coexistence:
-        // When >= 13,800 MiB is free and qwen-gate requested 0 CPU layers, keep --vram-reserve-mib 1000 (100% GPU residency, 0 pinned complement).
-        // When another GPU program holds >= ~2.2 GiB (or qwen-gate requested --n-cpu-moe N on a ceiling reload), raise --vram-reserve-mib
-        // so both programs coexist safely without spilling into WDDM shared system RAM.
-        int ri = rest.IndexOf("--vram-reserve-mib");
-        if (ri >= 0 && ri + 1 < rest.Count)
-        {
-            int want = int.Parse(rest[ri + 1]);
-            int free = FreeVramMiB();
-            int adj = want;
-            if (free > 0 && free < 13800)
-                adj = Math.Max(2500, want > 2500 ? Math.Min(want, free - 8700) : 2500);
-            if (cpuMoeLayers > 0)
-            {
-                int fromLayers = 1000 + cpuMoeLayers * 210;
-                if (free > 0) fromLayers = Math.Min(fromLayers, Math.Max(2500, free - 5200));
-                adj = Math.Max(adj, Math.Min(8400, fromLayers));
-            }
-            if (adj != want)
-            {
-                Log("card has " + free + " MiB free (cpu_moe=" + cpuMoeLayers + "): keep-free " + want + " -> " + adj + " MiB");
-                rest[ri + 1] = adj.ToString();
-            }
-        }
+        int lazyPid = -1;
+        long lazyTicks = 0;
+        AnonymousPipeServerStream guardPipe = null;
 
-        // Dynamic RAM coexistence:
-        // Basalt's FileExpertSource requires ~8.5 GiB of reserve + driver page-tracking overhead above the pinned budget.
-        // - When >= 13.5 GiB RAM is free, pin 4..8 GiB of cold experts in DDR5 RAM (215-376 tok/s, zero SSD reads, >= 4 GiB left free).
-        // - When < 13.5 GiB RAM is free (e.g. WSL / Rust / IDE builds active), switch to buffered --mmap-experts --prefill auto:16384
-        //   (0 MiB locked RAM, ~82-94 tok/s via Windows file cache, avoiding unbuffered 0-GiB complement fallback).
-        int rbi = rest.IndexOf("--resident-budget-gib");
-        if (rbi >= 0 && rbi + 1 < rest.Count)
+        // Serialize startup + VRAM/RAM probes against any in-flight --guard /unload from a previous session!
+        using (Mutex life = LifeMutex(inner))
         {
-            int wantGib;
-            int freeRam = FreeRamMiB();
-            if (freeRam > 0 && int.TryParse(rest[rbi + 1], out wantGib))
+            bool lifeOwn = TakeMutex(life, 240000);
+            try
             {
-                if (freeRam < 13500)
+                // 1. Dynamic GPU VRAM coexistence (smooth 432 MiB/layer NVFP4 ramp; no cliff at 13.8 GiB)
+                int ri = rest.IndexOf("--vram-reserve-mib");
+                if (ri >= 0 && ri + 1 < rest.Count)
                 {
-                    Log("PC has " + freeRam + " MiB free RAM: switching --resident-budget-gib " + wantGib + " -> --mmap-experts --prefill auto:16384 (0 locked RAM)");
-                    rest.RemoveAt(rbi + 1);
-                    rest.RemoveAt(rbi);
-                    if (!rest.Contains("--mmap-experts")) rest.Add("--mmap-experts");
-                    if (!rest.Contains("--prefill")) { rest.Add("--prefill"); rest.Add("auto:16384"); }
-                    int rri = rest.IndexOf("--ram-reserve-mib");
-                    if (rri >= 0 && rri + 1 < rest.Count)
+                    int want = int.Parse(rest[ri + 1], CultureInfo.InvariantCulture);
+                    int free = FreeVramMiB();
+                    int adj = want;
+                    if (free > 0 && free < 13000)
+                        adj = Math.Max(want, Math.Min(4500, 14200 - free));
+                    if (cpuMoeLayers > 0)
                     {
-                        int curRes;
-                        if (int.TryParse(rest[rri + 1], out curRes) && curRes > 1536) rest[rri + 1] = "1536";
+                        int fromLayers = want + cpuMoeLayers * 432;
+                        if (free > 0) fromLayers = Math.Min(fromLayers, Math.Max(2000, free - 4800));
+                        adj = Math.Max(adj, Math.Min(8800, fromLayers));
                     }
+                    // Quantize dynamic adjustments to 256 MiB steps so minor 10 MiB DWM jitter keeps cfgSig stable
+                    if (adj != want) adj = ((adj + 127) / 256) * 256;
+                    if (adj != want)
+                    {
+                        Log("card has " + free + " MiB free (cpu_moe=" + cpuMoeLayers + "): keep-free " + want + " -> " + adj + " MiB");
+                        rest[ri + 1] = adj.ToString(CultureInfo.InvariantCulture);
+                    }
+                }
+
+                // 2. Dynamic host RAM coexistence (2-band hysteresis at 9.6 GiB free RAM; supports fractional GiB like 8.75)
+                // - >= 9,600 MiB free: keep --resident-budget-gib as configured (e.g. 8.75 GiB -> full complement + ~420 lendable
+                //   slots for 0-ms async loan return; Basalt's FileExpertSource smoothly clamps if 9.6..13.5 GiB free without changing cfgSig).
+                // - < 9,600 MiB free (heavy WSL/Rust builds): switch to --mmap-experts --prefill auto:16384 (0 MiB locked RAM).
+                int rbi = rest.IndexOf("--resident-budget-gib");
+                if (rbi >= 0 && rbi + 1 < rest.Count)
+                {
+                    double wantGib;
+                    int freeRam = FreeRamMiB();
+                    if (freeRam > 0 && double.TryParse(rest[rbi + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out wantGib))
+                    {
+                        if (freeRam < 9600)
+                        {
+                            Log("PC has " + freeRam + " MiB free RAM: switching --resident-budget-gib " +
+                                wantGib.ToString(CultureInfo.InvariantCulture) + " -> --mmap-experts --prefill auto:16384 (0 locked RAM)");
+                            rest.RemoveAt(rbi + 1);
+                            rest.RemoveAt(rbi);
+                            if (!rest.Contains("--mmap-experts")) rest.Add("--mmap-experts");
+                            if (!rest.Contains("--prefill")) { rest.Add("--prefill"); rest.Add("auto:16384"); }
+                        }
+                    }
+                }
+
+                string pyExe = Path.Combine(dir, @".venv\Scripts\python.exe");
+                string engExe = Path.Combine(dir, @"bin\basalt.exe");
+                StringBuilder sb = new StringBuilder();
+                sb.Append("-m serve.server --engine-bin \"" + engExe + "\" --model \"" + model + "\" --host 127.0.0.1 --port " + inner + " --alias " + alias + " --lazy");
+                foreach (string r in rest) sb.Append(" " + (r.IndexOf(' ') >= 0 ? "\"" + r + "\"" : r));
+                string lazyArgs = sb.ToString();
+                string cfgSig = ShortHash(dir + "|" + lazyArgs);
+
+                string sf = StateFile(inner);
+                string oldSig;
+                ReadStateFile(sf, out lazyPid, out oldSig, out lazyTicks);
+
+                bool alreadyLoaded = false;
+                bool reuseRouter = (lazyPid > 0 && SameRouter(lazyPid, lazyTicks) && oldSig == cfgSig && RouterUp(inner, out alreadyLoaded));
+
+                if (!reuseRouter)
+                {
+                    if (lazyPid > 0 && SameRouter(lazyPid, lazyTicks))
+                    {
+                        Log("restarting lazy router on port " + inner + " (config changed)");
+                        string tmp;
+                        HttpJson("POST", "http://127.0.0.1:" + inner + "/unload", "{}", 120000, out tmp);
+                        WaitHealthUnloaded(inner, 10000);
+                        KillTree(lazyPid, lazyTicks);
+                        Thread.Sleep(250);
+                    }
+                    string routerLog = Path.Combine(logDir, "serve-lazy-" + inner + ".log");
+                    ProcessStartInfo psi = new ProcessStartInfo("cmd.exe",
+                        "/c \"\"" + pyExe + "\" " + lazyArgs + " >> \"" + routerLog + "\" 2>&1\"");
+                    psi.WorkingDirectory = dir;
+                    psi.UseShellExecute = false;
+                    psi.CreateNoWindow = true;
+                    Log("starting persistent lazy router: python.exe " + lazyArgs);
+                    Process rp = Process.Start(psi);
+                    lazyPid = rp.Id;
+                    lazyTicks = ProcessStartTicks(lazyPid);
+
+                    Stopwatch rsw = Stopwatch.StartNew();
+                    bool up = false;
+                    while (rsw.ElapsedMilliseconds < 45000 && !rp.HasExited)
+                    {
+                        if (RouterUp(inner, out alreadyLoaded)) { up = true; break; }
+                        Thread.Sleep(40);
+                    }
+                    if (!up)
+                    {
+                        Log("lazy router failed to start on port " + inner);
+                        KillTree(lazyPid, lazyTicks);
+                        return 1;
+                    }
+                    try { File.WriteAllText(sf, lazyPid + "|" + cfgSig + "|" + lazyTicks); } catch { }
+                    Log("lazy router ready in " + rsw.ElapsedMilliseconds + " ms");
                 }
                 else
                 {
-                    int fitGib = Math.Max(4, (freeRam - 8800) / 1024);
-                    if (fitGib < wantGib)
+                    Log("reusing warm lazy router pid=" + lazyPid + " on port " + inner);
+                }
+
+                // Start pipe-watched guard buddy BEFORE loading so any termination triggers serialized graceful /unload
+                guardPipe = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable);
+                string selfExe = Process.GetCurrentProcess().MainModule.FileName;
+                string guardLog = Path.Combine(logDir, "msi4-guard.log");
+                ProcessStartInfo gpsi = new ProcessStartInfo(selfExe,
+                    "--guard " + inner + " " + guardPipe.GetClientHandleAsString() + " " + lazyPid + " " + lazyTicks + " \"" + guardLog + "\"");
+                gpsi.WorkingDirectory = Path.GetDirectoryName(selfExe);
+                gpsi.UseShellExecute = false;
+                gpsi.CreateNoWindow = true;
+                Process.Start(gpsi);
+                guardPipe.DisposeLocalCopyOfClientHandle();
+
+                bool loadedOk = false;
+                for (int attempt = 1; attempt <= 2; attempt++)
+                {
+                    Stopwatch lsw = Stopwatch.StartNew();
+                    string lresp;
+                    int lcode = HttpJson("POST", "http://127.0.0.1:" + inner + "/load", "{}", 300000, out lresp);
+                    bool isLoaded = false;
+                    if (lcode == 200 && RouterUp(inner, out isLoaded) && isLoaded)
                     {
-                        Log("PC has " + freeRam + " MiB free RAM: scaling --resident-budget-gib " + wantGib + " -> " + fitGib + " GiB");
-                        rest[rbi + 1] = fitGib.ToString();
+                        Log("engine loaded in " + lsw.ElapsedMilliseconds + " ms");
+                        loadedOk = true;
+                        break;
                     }
+                    Log("load attempt " + attempt + " FAILED (HTTP " + lcode + "): " + lresp);
+                    DumpRecentEngineLog();
+                    if (attempt == 2) break;
+                    Thread.Sleep(1500);
+                }
+                if (!loadedOk)
+                {
+                    guardPipe.Close();
+                    return 1;
                 }
             }
-        }
-
-        string pyExe = Path.Combine(dir, @".venv\Scripts\python.exe");
-        string engExe = Path.Combine(dir, @"bin\basalt.exe");
-        StringBuilder sb = new StringBuilder();
-        sb.Append("-m serve.server --engine-bin \"" + engExe + "\" --model \"" + model + "\" --host 127.0.0.1 --port " + inner + " --alias " + alias + " --lazy");
-        foreach (string r in rest) sb.Append(" " + (r.IndexOf(' ') >= 0 ? "\"" + r + "\"" : r));
-        string lazyArgs = sb.ToString();
-        string cfgSig = ShortHash(dir + "|" + lazyArgs);
-
-        string sf = StateFile(inner);
-        int lazyPid = -1;
-        string oldSig = "";
-        if (File.Exists(sf))
-        {
-            try
+            finally
             {
-                string[] parts = File.ReadAllText(sf).Trim().Split('|');
-                if (parts.Length >= 2) { int.TryParse(parts[0], out lazyPid); oldSig = parts[1]; }
+                if (lifeOwn) { try { life.ReleaseMutex(); } catch { } }
             }
-            catch { }
-        }
-
-        bool alreadyLoaded = false;
-        bool reuseRouter = (lazyPid > 0 && PidAlive(lazyPid) && oldSig == cfgSig && RouterUp(inner, out alreadyLoaded));
-
-        if (!reuseRouter)
-        {
-            if (lazyPid > 0 && PidAlive(lazyPid))
-            {
-                Log("restarting lazy router on port " + inner + " (VRAM share config changed)");
-                string tmp;
-                HttpJson("POST", "http://127.0.0.1:" + inner + "/unload", "{}", 30000, out tmp);
-                KillTree(lazyPid);
-                Thread.Sleep(300);
-            }
-            string routerLog = Path.Combine(logDir, "serve-lazy-" + inner + ".log");
-            ProcessStartInfo psi = new ProcessStartInfo("cmd.exe",
-                "/c \"\"" + pyExe + "\" " + lazyArgs + " >> \"" + routerLog + "\" 2>&1\"");
-            psi.WorkingDirectory = dir;
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-            Log("starting persistent lazy router: python.exe " + lazyArgs);
-            Process rp = Process.Start(psi);
-            lazyPid = rp.Id;
-
-            Stopwatch rsw = Stopwatch.StartNew();
-            bool up = false;
-            while (rsw.ElapsedMilliseconds < 45000 && !rp.HasExited)
-            {
-                if (RouterUp(inner, out alreadyLoaded)) { up = true; break; }
-                Thread.Sleep(50);
-            }
-            if (!up)
-            {
-                Log("lazy router failed to start on port " + inner);
-                KillTree(lazyPid);
-                return 1;
-            }
-            try { File.WriteAllText(sf, lazyPid + "|" + cfgSig); } catch { }
-            Log("lazy router ready in " + rsw.ElapsedMilliseconds + " ms");
-        }
-        else
-        {
-            Log("reusing warm lazy router pid=" + lazyPid + " on port " + inner);
-        }
-
-        // Start pipe-watched guard buddy so qwen-gate's TerminateProcess triggers graceful POST /unload
-        AnonymousPipeServerStream guardPipe = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable);
-        string selfExe = Process.GetCurrentProcess().MainModule.FileName;
-        string guardLog = Path.Combine(logDir, "msi4-guard.log");
-        ProcessStartInfo gpsi = new ProcessStartInfo(selfExe,
-            "--guard " + inner + " " + guardPipe.GetClientHandleAsString() + " " + lazyPid + " \"" + guardLog + "\"");
-        gpsi.WorkingDirectory = Path.GetDirectoryName(selfExe);
-        gpsi.UseShellExecute = false;
-        gpsi.CreateNoWindow = true;
-        Process.Start(gpsi);
-        guardPipe.DisposeLocalCopyOfClientHandle();
-
-        // Trigger POST /load (with 1 retry on transient failure)
-        bool loadedOk = false;
-        for (int attempt = 1; attempt <= 2; attempt++)
-        {
-            Stopwatch lsw = Stopwatch.StartNew();
-            string lresp;
-            int lcode = HttpJson("POST", "http://127.0.0.1:" + inner + "/load", "{}", 300000, out lresp);
-            bool isLoaded = false;
-            if (lcode == 200 && RouterUp(inner, out isLoaded) && isLoaded)
-            {
-                Log("engine loaded in " + lsw.ElapsedMilliseconds + " ms");
-                loadedOk = true;
-                break;
-            }
-            Log("load attempt " + attempt + " FAILED (HTTP " + lcode + "): " + lresp);
-            DumpRecentEngineLog();
-            if (attempt == 2) break;
-            Thread.Sleep(1500);
-        }
-        if (!loadedOk)
-        {
-            guardPipe.Close();
-            return 1;
         }
 
         TcpListener listener = new TcpListener(IPAddress.Parse(host), port);
@@ -501,16 +586,24 @@ class BasaltEngineMsi4
         acc.IsBackground = true;
         acc.Start();
 
-        // Keep running until qwen-gate stops us, or if the backend model/router unexpectedly dies.
-        while (PidAlive(lazyPid))
+        int consecutiveMisses = 0;
+        while (SameRouter(lazyPid, lazyTicks))
         {
             Thread.Sleep(1000);
             bool stillLoaded;
             if (!RouterUp(inner, out stillLoaded) || !stillLoaded)
             {
-                Log("backend engine stopped unexpectedly; exiting wrapper");
-                guardPipe.Close();
-                return 1;
+                consecutiveMisses++;
+                if (consecutiveMisses >= 3)
+                {
+                    Log("backend engine stopped unexpectedly (3 consecutive health misses); exiting wrapper");
+                    guardPipe.Close();
+                    return 1;
+                }
+            }
+            else
+            {
+                consecutiveMisses = 0;
             }
         }
         Log("lazy router exited; exiting wrapper");

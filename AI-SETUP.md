@@ -22,7 +22,7 @@ Run a read-only check and report a short summary to the user:
    - Visual Studio 2022 x64 C++ compiler (`cl.exe` via `vswhere.exe` or VS Developer Command Prompt)
    - CUDA 13.x (`nvcc --version`, plus `cudart64_13.dll`, `cublas64_13.dll`, `cublasLt64_13.dll`)
    - `cmake --version` (3.24+) and `ninja --version` (note: if missing, `cmake` and `ninja` can be installed cleanly inside a Python venv via `pip install cmake ninja` with no admin rights).
-   - Optional: `go version` (only needed if recompiling `qwen-gate` from Go source), `csc.exe` at `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe` (built into Windows, compiles `basalt-engine-msi4.cs` with zero installs), and `opencode --version`.
+   - Optional: `csc.exe` at `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe` (built into Windows; compiles both `qwen-gate.cs` and `basalt-engine-msi4.cs` with zero installs) and `opencode --version`.
 
 ---
 
@@ -32,7 +32,7 @@ Ask the user concisely (if they haven't already specified):
 1. **Model File:**
    - Do they already have a `.basalt` file on disk?
    - If not, which pack should you download?
-     - **Recommended — Uncensored Coding & Agent Flagship (`Qwen4 Unbound 1.4`, 4.5-bit `NVFP4`, `32.02 GiB`):** `Qwen4-35B-A3B-Unbound-NVFP4.basalt` (`--revision v1.4`) from `nokeepai/Qwen4-35B-A3B-Unbound-Basalt`. Uncensored (`0.2%` refusals) and preference-trained for exact tool calls (`94%` BFCL) and coding. Holds ~5,880 hottest experts in 16 GB VRAM + ~4,360 colder experts in DDR5 RAM (`--vram-reserve-mib 1200 --resident-budget-gib 8`) with live GPU adaptive swaps (`215–380 tok/s`).
+     - **Recommended — Uncensored Coding & Agent Flagship (`Qwen4 Unbound 1.4`, 4.5-bit `NVFP4`, `32.02 GiB`):** `Qwen4-35B-A3B-Unbound-NVFP4.basalt` (`--revision v1.4`) from `nokeepai/Qwen4-35B-A3B-Unbound-Basalt`. Uncensored and preference-trained for exact tool calls and coding. Holds ~5,890 hottest experts in 16 GB VRAM + ~4,350 colder experts and ~700 lendable prompt slots in DDR5 RAM (`--vram-reserve-mib 1200 --resident-budget-gib 8.75 --drafter dflash2`) with live GPU adaptive swaps (`235–397 tok/s`).
      - **Lightweight 100%-VRAM Uncensored STQ (2.25 bpw, `23.75 GiB`):** `svpak/Qwen4-35B-A3B-Abliterated-STQ-2.25bpw-8GB-Basalt` (`8.58 GiB` experts -> 100% GPU resident, `2.7 GiB` RAM working set).
      - **Standard Calibrated STQ (2.75 bpw, `25.62 GiB`):** `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` from `florian862-art/Qwen4-35B-A3B-STQ-Basalt` (`10.46 GiB` experts -> 100% GPU resident up to ~131k context).
      - *(For 12 GB GPUs: use a `2.25 bpw` or `2.50 bpw` pack; Basalt automatically places the experts that fit in VRAM and streams the remainder.)*
@@ -67,11 +67,13 @@ Create an NVMe conversation cache directory (e.g. `cache\qwen-conv`).
 
 ### 16 GB VRAM + 32 GB+ System RAM (Primary Target — RTX 5080 / RTX 5070 Ti with `Qwen4 Unbound 1.4 NVFP4`)
 ```text
---max-running 1 --max-context 262144 --kv nvfp4 --ple-io direct --drafter mtp
---ram-reserve-mib 2048 --reasoning-effort low --temperature 0.2 --top-p 0.85 --vision dynamic
---vram-reserve-mib 1200 --resident-budget-gib 8 --checkpoint-pool-mib 384
---conversation-cache-mib 0 --conversation-cache-disk-mib 16384
+--max-running 1 --max-context 262144 --kv nvfp4 --ple-io direct --drafter dflash2
+--ram-reserve-mib 1536 --reasoning-effort low --temperature 0.2 --top-p 0.85 --vision dynamic
+--vram-reserve-mib 1200 --resident-budget-gib 8.75 --checkpoint-pool-mib 384
+--conversation-cache-mib 0 --conversation-cache-disk-mib 16384 --conversation-cache-disk-min-tokens 2048
 --conversation-cache-dir <ABS_PATH_TO_CONV_CACHE> --conversation-cache-disk-queue-mib 3072
+--expert-profile <ABS_PATH_TO_CONV_CACHE>\unbound14-expert.prof
+--expert-profile-save <ABS_PATH_TO_CONV_CACHE>\unbound14-expert.prof
 ```
 *(For 100%-VRAM STQ packs like `2.25 bpw` or `2.75 bpw`, set `--vram-reserve-mib 1000 --resident-budget-gib 1`; Basalt skips the host RAM complement automatically when all 10,240 experts fit in VRAM.)*
 
@@ -85,10 +87,11 @@ Create an NVMe conversation cache directory (e.g. `cache\qwen-conv`).
 ## Step 5: Configure Mode B (On-Demand Gate) & OpenCode (If Requested)
 
 - **On-Demand Gate (`tools/windows_16gb_gate/`):**
-  1. Compile the C# persistence adapter using Windows's built-in compiler:
-     `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /out:basalt-engine-msi4.exe tools\windows_16gb_gate\basalt-engine-msi4.cs`
+  1. Compile both the native `nvml.dll` C# gate and persistence adapter using Windows's built-in compiler (zero extra installs):
+     `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize+ /out:qwen-gate.exe tools\windows_16gb_gate\qwen-gate.cs`
+     `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize+ /out:basalt-engine-msi4.exe tools\windows_16gb_gate\basalt-engine-msi4.cs`
   2. Set `BASALT_DIR` to the repo/bundle directory (or edit the default path in `basalt-engine-msi4.cs` before compiling).
-  3. Build `tools\windows_16gb_gate\qwen-gate` with `go build -o qwen-gate.exe .`, copy `tools\windows_16gb_gate\qwen-gate.example.cfg` to `qwen-gate.cfg` beside `qwen-gate.exe`, update `engine=`, `model=`, `log_dir=`, and `--conversation-cache-dir` to the user's real paths, and register a user logon Scheduled Task (or startup shortcut) if desired.
+  3. Copy `tools\windows_16gb_gate\qwen-gate.example.cfg` to `qwen-gate.cfg` beside `qwen-gate.exe`, update `engine=`, `model=`, `log_dir=`, and `--conversation-cache-dir` / `--expert-profile(-save)` to the user's real paths, and register a user logon Scheduled Task (or startup shortcut) if desired.
 - **OpenCode / T3 Code Integration:**
   - Merge the `local` provider block from `tools\windows_16gb_gate\opencode.example.json` into `%USERPROFILE%\.config\opencode\opencode.json` (backing up any existing file first!). Keep **one single model entry** (`qwen4`) with `"reasoning": true` and `"variants"` (`none`, `low`, `high`, `max`) so T3 Code and OpenCode expose their native **Reasoning** effort selector cleanly.
 

@@ -16,7 +16,7 @@
           "attachment": true,
           "limit": {
             "context": 262144,
-            "output": 16384
+            "output": 32768
           },
           "modalities": {
             "input": [

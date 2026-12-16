@@ -50,7 +50,7 @@ python -m venv .venv
 Pick **one** `.basalt` pack depending on whether you want **maximum coding & agent tool-call intelligence** (full 4.5-bit Blackwell `NVFP4`, recommended for 16 GB VRAM + 32 GB RAM) or **minimum RAM footprint** (100% VRAM-only STQ packs):
 
 - **Recommended — Uncensored Coding & Agent Flagship (`Qwen4 Unbound 1.4`, 4.5-bit `NVFP4`, `32.02 GiB`):**
-  Download `Qwen4-35B-A3B-Unbound-NVFP4.basalt` (`--revision v1.4`) from [`nokeepai/Qwen4-35B-A3B-Unbound-Basalt`](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-Basalt). Uncensored (`0.2%` refusals) and preference-trained for exact tool calls (`94%` BFCL), coding, and concise thinking. Holds ~5,880 hottest experts (`9.7 GiB`) in VRAM + ~4,360 colder experts (`7.2 GiB`) in DDR5 RAM with live GPU adaptive swaps (**215–380 tok/s**, `96–98%` GPU cache hit rate, and falls back automatically to `0 MiB` locked RAM via `--mmap-experts` during heavy builds).
+  Download `Qwen4-35B-A3B-Unbound-NVFP4.basalt` (`--revision v1.4`) from [`nokeepai/Qwen4-35B-A3B-Unbound-Basalt`](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-Basalt). Uncensored and preference-trained for exact tool calls, coding, and concise thinking. Holds ~5,890 hottest experts (`9.7 GiB`) in VRAM + ~4,350 colder experts (`7.2 GiB`) and ~700 lendable prompt slots (`--resident-budget-gib 8.75`) in DDR5 RAM with live GPU adaptive swaps, 0-ms async loan returns, and `--drafter dflash2` (**235–397 tok/s** on coding & agent tool calls, falling back automatically to `0 MiB` locked RAM via `--mmap-experts` during heavy builds).
 - **Lightweight 100%-VRAM Uncensored STQ (2.25 bpw, `8.58 GiB` experts — `2.7 GiB` RAM, 100% GPU resident):**
   Download from [`svpak/Qwen4-35B-A3B-Abliterated-STQ-2.25bpw-8GB-Basalt`](https://huggingface.co/svpak/Qwen4-35B-A3B-Abliterated-STQ-2.25bpw-8GB-Basalt).
 - **Standard Calibrated STQ (2.75 bpw, `10.46 GiB` experts — 100% GPU resident up to ~131k context):**
@@ -66,18 +66,19 @@ mkdir cache\qwen-conv
   --engine-bin bin\basalt.exe ^
   --model C:\path\to\Qwen4-35B-A3B-Unbound-NVFP4.basalt ^
   --host 127.0.0.1 --port 18080 --alias qwen4 ^
-  --max-running 1 --max-context 262144 --kv nvfp4 --ple-io direct --drafter mtp ^
-  --ram-reserve-mib 2048 --reasoning-effort low --temperature 0.2 --top-p 0.85 --vision dynamic ^
-  --vram-reserve-mib 1200 --resident-budget-gib 8 --checkpoint-pool-mib 384 ^
-  --conversation-cache-mib 0 --conversation-cache-disk-mib 16384 ^
-  --conversation-cache-dir cache\qwen-conv --conversation-cache-disk-queue-mib 3072
+  --max-running 1 --max-context 262144 --kv nvfp4 --ple-io direct --drafter dflash2 ^
+  --ram-reserve-mib 1536 --reasoning-effort low --temperature 0.2 --top-p 0.85 --vision dynamic ^
+  --vram-reserve-mib 1200 --resident-budget-gib 8.75 --checkpoint-pool-mib 384 ^
+  --conversation-cache-mib 0 --conversation-cache-disk-mib 16384 --conversation-cache-disk-min-tokens 2048 ^
+  --conversation-cache-dir cache\qwen-conv --conversation-cache-disk-queue-mib 3072 ^
+  --expert-profile cache\qwen-conv\unbound14-expert.prof --expert-profile-save cache\qwen-conv\unbound14-expert.prof
 ```
 *(For the smaller 2.25/2.75 bpw 100%-VRAM STQ packs, use `--vram-reserve-mib 1000 --resident-budget-gib 1` — Basalt automatically skips the host RAM copy when all 10,240 experts fit in VRAM.)*
 Your OpenAI- & Anthropic-compatible API is now live at `http://127.0.0.1:18080/v1` (web UI at `http://127.0.0.1:18080/`).
 
 #### Mode B — On-Demand 0-VRAM GPU-Sharing Gate (best for daily desktop / gaming / audio / ComfyUI PCs)
 Keeps **0 MB of VRAM** in use until a request arrives, automatically yields the GPU when another app needs it, and flushes your active chat to SSD before unloading so long sessions resume in `<0.4 s`:
-- Follow **[tools/windows_16gb_gate/README.md](tools/windows_16gb_gate/README.md)** (includes the Go gate source, zero-dependency C# persistence wrapper compiled with Windows's built-in `csc.exe`, and `qwen-gate.example.cfg`).
+- Follow **[tools/windows_16gb_gate/README.md](tools/windows_16gb_gate/README.md)** (both `qwen-gate.cs` and `basalt-engine-msi4.cs` compile out-of-the-box with Windows's built-in `csc.exe` using direct `nvml.dll` calls — zero extra runtime installs needed).
 
 ### 5. Connect to T3 Code / OpenCode
 Copy **[tools/windows_16gb_gate/opencode.example.json](tools/windows_16gb_gate/opencode.example.json)** into `%USERPROFILE%\.config\opencode\opencode.json` (adjust `baseURL` to `:18080/v1` for Mode A or `:19090/v1` for Mode B).
@@ -106,16 +107,15 @@ Tested on `Qwen4-35B-A3B` STQ 2.25 bpw (`23.75 GiB` pack, `262,144` max context,
 ## What Changed Under the Hood (and Ideas to Push Further)
 
 ### Implemented in `msi-5080`
-1. **Parallel File-Order Cached Windows Loader (`src/core/loader.cpp`):** Replaces serialized NTFS unbuffered mapped reads with multi-threaded file-order buffered reads (loads 11.6 GiB of GPU weights in ~6.3 s while letting Windows reclaim file-cache pages freely).
-2. **Zero Pinned Host Complement at 100% GPU Residency (`src/models/qwen4exp/load/`):** Moves the `515 MiB` Q8_0 token embedding to VRAM, streams the `864 MiB` vision tower per image instead of pinning it in RAM, trims the checkpoint ring (`--checkpoint-pool-mib 384`), and skips the `1.00 GiB` CUDA-pinned host backup whenever all `10,240` experts fit in VRAM.
-3. **Exclusive Own-First Prompt Buffers & Parallel `Loader` Refills (`src/models/qwen4exp/serve/`):** Allocates short/medium prompt buffers directly in free VRAM (`0` borrowed expert slots, `2×` faster short-prompt TTFT) and refills large image/long-prompt loans via the multi-threaded file-order `Loader` (`10.1 s -> 1.45 s` image latency).
-4. **Fast Start-Up & Warm Lazy Router:** Disk-caches `--list-flags` and `--gpu-plan` in `~/.cache/basalt/`, defers startup dummy 2048×2048 vision encode (`stage_meta`), drops duplicate home-session `1..8` solo CUDA graphs (`+48 MiB` VRAM), and replaces 100k random startup PLE reads with a 1,025-token repeating warm-up.
-5. **Lossless Exit Conversation Flush & Persistent 2-Bit Clock PLE Cache:** Flushes trailing conversation tokens with `stale = 1` on clean unload (`POST /unload` / `QUIT`) and persists the `77.1 MiB` hot PLE `RowCache` (`ple_row_cache.bin`) across unloads.
+1. **Parallel File-Order Direct-Host Windows Loader (`src/core/loader.cpp`):** Replaces serialized NTFS unbuffered mapped reads with multi-threaded file-order buffered reads, sorting host reads in ascending `(file, offset)` order and bypassing double-staged GPU host copies on unaligned `1,769,488 B` NVFP4 expert blobs (cutting `19.9 GiB` GPU+RAM load time from `19.9 s -> 10.7 s`).
+2. **Zero Pinned Host Complement at 100% GPU Residency & 0-ms Async Loan Return (`src/models/qwen4exp/load/`, `serve/`):** Moves the `515 MiB` Q8_0 token embedding to VRAM, streams the `864 MiB` vision tower per image instead of pinning it in RAM, trims the checkpoint ring (`--checkpoint-pool-mib 384`), skips the `1.00 GiB` CUDA-pinned host backup whenever all `10,240` experts fit in VRAM, and backs ~700 lendable prompt slots in DDR5 RAM under `--resident-budget-gib 8.75` for non-blocking `async loan return`.
+3. **Exclusive Own-First Prompt Buffers & Sync-Free `Loader` Refills (`src/models/qwen4exp/serve/`):** Allocates short/medium prompt buffers directly in free VRAM when room allows, refills large loans via the multi-threaded file-order `Loader` (`10.1 s -> 1.45 s` image latency), and avoids full-device `cudaFreeHost` staging syncs on routine `<512`-slot refills.
+4. **Fast Start-Up, Native `nvml.dll` Gate & Warm Lazy Router:** Disk-caches `--list-flags` and `--gpu-plan` in `~/.cache/basalt/`, defers startup dummy 2048×2048 vision encode (`stage_meta`), drops duplicate home-session `1..8` solo CUDA graphs (`+48 MiB` VRAM), replaces `nvidia-smi` gate sleeps with `<0.2 ms` `nvml.dll` queries + race-free `"stopping"` mutex synchronization (`qwen-gate.cs`), and fixes `Service.run()` think-close token parsing (`serve/service.py`).
+5. **Lossless Exit Conversation Flush, Learned Expert Profile & Sparse V2 PLE Cache (`src/ngram/ple_reader.cpp`):** Flushes trailing conversation tokens (`stale = 1`, `--conversation-cache-disk-min-tokens 2048`) and learned `--expert-profile-save` rankings on clean unload, and persists the 2-bit Clock PLE `RowCache` in sparse `BSLTPLE2` format with FNV-1a checksum + 64 KiB pack-header fingerprint (`80.9 MB / 520 ms -> ~3 MB / 10 ms` per unload).
 
 ### Open Ideas for Contributors
 - **Unified Elastic VRAM "Soft-Park" (`POST /v1/vram` + Elastic KV):** Lend ~8 GiB of `xcache` back to other GPU apps in `<50 ms` without unloading, once capacity accounting across `128 MiB` head segments and dynamic vision own-VRAM fallback are unified.
-- **Native `nvml.dll` Gate:** Replace `nvidia-smi` polling sleeps in `qwen-gate` with direct `nvml.dll` calls to shave ~3.5 s more off cold gate wake-ups (`~11.7 s -> ~8.2 s`).
-- **Community ~2.65–2.75 bpw Uncensored STQ Pack:** Use the remaining ~2.0 GiB of free VRAM headroom at 131k context to cut routed-expert quantization rounding error by ~30% at the exact same full-GPU speed.
+- **Community ~2.65–2.75 bpw Uncensored STQ Pack:** Use the remaining ~2.0 GiB of free VRAM headroom at 131k context to cut routed-expert quantization rounding error by ~30% at 100% GPU residency.
 
 ---
 

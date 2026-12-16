@@ -335,7 +335,7 @@ bool Engine::refill_slots_bulk(basalt::core::ExpertCache& xc, int dev,
         plan.add(it);
     }
     const bool ok = loader->run(plan, e);
-    loader->release_staging();
+    if (file_items.size() > 512) loader->release_staging();
     if (ok) xc.note_filled((int64_t) file_items.size());
     return ok;
 }
