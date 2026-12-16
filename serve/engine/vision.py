@@ -45,8 +45,16 @@ def _unlink_quietly(path: Path) -> None:
         pass
 
 
-def _plan_cache_file() -> Path:
-    return Path.home() / ".cache" / "basalt" / "gpu_plan_cache_v1.json"
+def _enc_path(path) -> str:
+    """Quote a path the sidecar's ENC line would otherwise split: the sidecar reads \\ and \" escapes."""
+    text = os.fspath(path)
+    if not isinstance(text, str):
+        raise TypeError("encoder paths must be text")
+    if "\r" in text or "\n" in text or "\0" in text:
+        raise ValueError("encoder paths cannot contain CR, LF or NUL")
+    if not any(ch.isspace() or ch == '"' for ch in text):
+        return text
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, share=None) -> dict:
@@ -57,23 +65,6 @@ def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, s
     text, mode_text, share_text = gpu_text(value), gpu_text(mode), gpu_text(share)
     cmd = [engine_bin, "--model", path, *words, "--gpu-plan"] + (["--gpu", text] if text else []) + \
         (["--gpu-mode", mode_text] if mode_text else []) + (["--gpu-share", share_text] if share_text else [])
-    use_cache = os.environ.get("BASALT_NO_CLI_CACHE") != "1"
-    cache_key = None
-    if use_cache:
-        try:
-            est = os.stat(engine_bin)
-            mst = os.stat(path)
-            vis_dev = os.environ.get("CUDA_VISIBLE_DEVICES", "")
-            cache_key = json.dumps([os.path.abspath(engine_bin), est.st_mtime_ns, est.st_size,
-                                    os.path.abspath(path), mst.st_mtime_ns, mst.st_size, vis_dev, cmd[1:]])
-            cfile = _plan_cache_file()
-            if cfile.is_file():
-                data = json.loads(cfile.read_text(encoding="utf-8"))
-                cached = data.get(cache_key)
-                if isinstance(cached, dict) and cached and not cached.get("error"):
-                    return dict(cached)
-        except (OSError, ValueError, TypeError):
-            pass
     try:
         run = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
     except (OSError, subprocess.SubprocessError):
@@ -87,21 +78,6 @@ def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, s
         raise ValueError(plan["error"])
     if run.returncode != 0 or not plan:
         raise ValueError("; ".join(errors) or f"{engine_bin} could not check this model's flags (exit code {run.returncode})")
-    if use_cache and cache_key:
-        try:
-            cfile = _plan_cache_file()
-            cfile.parent.mkdir(parents=True, exist_ok=True)
-            data = json.loads(cfile.read_text(encoding="utf-8")) if cfile.is_file() else {}
-            if not isinstance(data, dict):
-                data = {}
-            if len(data) > 64:
-                data.clear()
-            data[cache_key] = plan
-            tmp = cfile.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data), encoding="utf-8")
-            tmp.replace(cfile)
-        except (OSError, ValueError, TypeError):
-            pass
     return plan
 
 
@@ -451,7 +427,7 @@ class Vision:
             import io
             from PIL import Image, UnidentifiedImageError
         except ImportError:
-            raise ValueError("this image format needs Pillow (python -m pip install pillow); JPEG, PNG, BMP and "
+            raise ValueError("this image format needs Pillow (`uv sync` in the Basalt folder); JPEG, PNG, BMP and "
                              "GIF work without it") from None
         try:
             Image.init()                                 # plugin sets differ between builds
@@ -649,7 +625,7 @@ class Vision:
             self.stopped = True
             return ""
         try:
-            self.proc.stdin.write(f"ENC {img} {out}\n")
+            self.proc.stdin.write(f"ENC {_enc_path(img)} {_enc_path(out)}\n")
             self.proc.stdin.flush()
         except (OSError, ValueError):                   # pipe broken: the sidecar stopped
             self.stopped = True
@@ -727,18 +703,19 @@ class Vision:
             self.videos.pop(k, None)
 
     def _quit(self):
-        proc = self.proc
-        if proc is None:
-            return
-        try:
-            if proc.poll() is None:
-                proc.stdin.write("QUIT\n")
-                proc.stdin.flush()
-                proc.stdin.close()
-                proc.wait(timeout=10)
-        except Exception:
-            pass
-        self._cleanup_proc(proc)
+        with self.lock:                                   # the encodes write under it: QUIT must not split one
+            proc = self.proc
+            if proc is None:
+                return
+            try:
+                if proc.poll() is None:
+                    proc.stdin.write("QUIT\n")
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                    proc.wait(timeout=10)
+            except Exception:
+                pass
+            self._cleanup_proc(proc)
 
     def close(self):
         """Shutdown: the encoder quits, and its work folder goes with the embeddings cached in it."""
@@ -935,6 +912,8 @@ def child_env(cfg: dict) -> dict:
     if gpu_list(cfg):                              # number cards as nvidia-smi does
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # CUDA's default order differs
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
+    if cfg.get("ram_table_share"):
+        env["BASALT_RAM_TABLE_SHARE"] = str(cfg["ram_table_share"])
     return env
 
 
