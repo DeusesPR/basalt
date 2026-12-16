@@ -1,8 +1,8 @@
 # Basalt — 16 GB Blackwell Windows Edition
 
-Run **Qwen4-35B-A3B** (35B Mixture-of-Experts, 3B active, standard or uncensored/abliterated) **100% on a single 16 GB NVIDIA Blackwell GPU (RTX 5080 / RTX 5070 Ti)** on Windows 11 at **340–660 tokens/s** up to **262,144 tokens of context**, while holding only **2.7 GiB of system RAM (`0 MiB` locked)**.
+This branch integrates Basalt 0.8.0 with an on-demand Windows launcher for Qwen4-35B-A3B on a 16 GB RTX 5080 and 32 GB of RAM. The NVFP4 Unbound pack uses VRAM, host RAM and NVMe together. Its maximum context here is 262,144 tokens.
 
-Includes an optional **On-Demand 0-VRAM GPU Gate** so the model uses **0 MB of graphics memory while idle**, steps aside automatically for games, ComfyUI, or audio/TTS tools, saves your live conversation to NVMe SSD before unloading, and **restores 40,000+ token coding chats in 0.36 seconds** when you come back.
+The [desktop setup](tools/windows_16gb_gate/README.md) adapts to other applications, releases GPU cache space during short pauses, and stops the model after two idle minutes. It also explains the optional OpenCode 2 workflow for local Qwen.
 
 ---
 
@@ -32,14 +32,11 @@ The agent playbook in **[AI-SETUP.md](AI-SETUP.md)** walks any coding AI through
 Open an **x64 Native Tools Command Prompt for VS 2022**:
 
 ```bat
-git clone -b msi-5080 https://github.com/DeusesPR/basalt.git
-cd basalt
-
+rem From the root of this desktop checkout
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=qwen4exp
 cmake --build build
 
-python -m venv .venv
-.venv\Scripts\pip install -r requirements.txt
+uv sync --locked --inexact
 ```
 
 - Make sure `cudart64_13.dll`, `cublas64_13.dll`, and `cublasLt64_13.dll` from your CUDA 13 `bin` folder are either on `PATH` or copied next to `bin\basalt.exe`.
@@ -67,26 +64,26 @@ mkdir cache\qwen-conv
   --model C:\path\to\Qwen4-35B-A3B-Unbound-NVFP4.basalt ^
   --host 127.0.0.1 --port 18080 --alias qwen4 ^
   --max-running 1 --max-context 262144 --kv nvfp4 --ple-io direct --drafter dflash2 ^
-  --ram-reserve-mib 1536 --reasoning-effort low --temperature 0.2 --top-p 0.85 --vision dynamic ^
-  --vram-reserve-mib 1200 --resident-budget-gib 8.75 --checkpoint-pool-mib 384 ^
+  --ram-reserve-mib 3072 --reasoning-effort low --temperature 0.2 --top-p 0.85 --vision dynamic ^
+  --vram-reserve-mib 2048 --resident-budget-gib 4.75 --checkpoint-pool-mib 256 ^
   --conversation-cache-mib 0 --conversation-cache-disk-mib 16384 --conversation-cache-disk-min-tokens 2048 ^
-  --conversation-cache-dir cache\qwen-conv --conversation-cache-disk-queue-mib 3072 ^
+  --conversation-cache-dir cache\qwen-conv --conversation-cache-disk-queue-mib 2176 ^
   --expert-profile cache\qwen-conv\unbound14-expert.prof --expert-profile-save cache\qwen-conv\unbound14-expert.prof
 ```
 *(For the smaller 2.25/2.75 bpw 100%-VRAM STQ packs, use `--vram-reserve-mib 1000 --resident-budget-gib 1` — Basalt automatically skips the host RAM copy when all 10,240 experts fit in VRAM.)*
 Your OpenAI- & Anthropic-compatible API is now live at `http://127.0.0.1:18080/v1` (web UI at `http://127.0.0.1:18080/`).
 
-#### Mode B — On-Demand 0-VRAM GPU-Sharing Gate (best for daily desktop / gaming / audio / ComfyUI PCs)
-Keeps **0 MB of VRAM** in use until a request arrives, automatically yields the GPU when another app needs it, and flushes your active chat to SSD before unloading so long sessions resume in `<0.4 s`:
-- Follow **[tools/windows_16gb_gate/README.md](tools/windows_16gb_gate/README.md)** (both `qwen-gate.cs` and `basalt-engine-msi4.cs` compile out-of-the-box with Windows's built-in `csc.exe` using direct `nvml.dll` calls — zero extra runtime installs needed).
+#### Mode B — Desktop gate
 
-### 5. Connect to T3 Code / OpenCode
-Copy **[tools/windows_16gb_gate/opencode.example.json](tools/windows_16gb_gate/opencode.example.json)** into `%USERPROFILE%\.config\opencode\opencode.json` (adjust `baseURL` to `:18080/v1` for Mode A or `:19090/v1` for Mode B).
-- Gives you **one clean `Qwen4 35B Uncensored (local)`** entry with T3 Code / OpenCode's native **Reasoning** dropdown (`Default`, `None`, `Low`, `High`, `Max`), tool calls, images, and MP4 video input.
+Follow [the gate instructions](tools/windows_16gb_gate/README.md). Compile `qwen-gate.cs` and `desktop.cs` together. This path starts the Python server directly and leaves the old MSI4 adapter available for legacy configurations.
+
+### 5. Connect to T3 Code or OpenCode
+
+Merge the local provider from [the example](tools/windows_16gb_gate/opencode.example.json) into your OpenCode configuration. Point it to `http://127.0.0.1:19090/v1` for the gate, or the actual port of a direct server. The example uses Medium by default and offers None, Low, Medium, High and Max.
 
 ---
 
-## Measured Benchmarks (RTX 5080 16 GB @ 360 W · Ryzen 9 9900X · 32 GB DDR5 · NVMe SSD)
+## Historical STQ benchmarks (RTX 5080 16 GB @ 360 W · Ryzen 9 9900X · 32 GB DDR5 · NVMe SSD)
 
 Tested on `Qwen4-35B-A3B` STQ 2.25 bpw (`23.75 GiB` pack, `262,144` max context, `--kv nvfp4`, greedy parity verified across all prompt, tool, vision, and video checks):
 
@@ -110,7 +107,7 @@ Tested on `Qwen4-35B-A3B` STQ 2.25 bpw (`23.75 GiB` pack, `262,144` max context,
 1. **Parallel File-Order Direct-Host Windows Loader (`src/core/loader.cpp`):** Replaces serialized NTFS unbuffered mapped reads with multi-threaded file-order buffered reads, sorting host reads in ascending `(file, offset)` order and bypassing double-staged GPU host copies on unaligned `1,769,488 B` NVFP4 expert blobs (cutting `19.9 GiB` GPU+RAM load time from `19.9 s -> 10.7 s`).
 2. **Zero Pinned Host Complement at 100% GPU Residency & 0-ms Async Loan Return (`src/models/qwen4exp/load/`, `serve/`):** Moves the `515 MiB` Q8_0 token embedding to VRAM, streams the `864 MiB` vision tower per image instead of pinning it in RAM, trims the checkpoint ring (`--checkpoint-pool-mib 384`), skips the `1.00 GiB` CUDA-pinned host backup whenever all `10,240` experts fit in VRAM, and backs ~700 lendable prompt slots in DDR5 RAM under `--resident-budget-gib 8.75` for non-blocking `async loan return`.
 3. **Exclusive Own-First Prompt Buffers & Sync-Free `Loader` Refills (`src/models/qwen4exp/serve/`):** Allocates short/medium prompt buffers directly in free VRAM when room allows, refills large loans via the multi-threaded file-order `Loader` (`10.1 s -> 1.45 s` image latency), and avoids full-device `cudaFreeHost` staging syncs on routine `<512`-slot refills.
-4. **Fast Start-Up, Native `nvml.dll` Gate & Warm Lazy Router:** Disk-caches `--list-flags` and `--gpu-plan` in `~/.cache/basalt/`, defers startup dummy 2048×2048 vision encode (`stage_meta`), drops duplicate home-session `1..8` solo CUDA graphs (`+48 MiB` VRAM), replaces `nvidia-smi` gate sleeps with `<0.2 ms` `nvml.dll` queries + race-free `"stopping"` mutex synchronization (`qwen-gate.cs`), and fixes `Service.run()` think-close token parsing (`serve/service.py`).
+4. The gate reads NVML to check GPU use. On a cold start this build rechecks available memory before placing the model.
 5. **Lossless Exit Conversation Flush, Learned Expert Profile & Sparse V2 PLE Cache (`src/ngram/ple_reader.cpp`):** Flushes trailing conversation tokens (`stale = 1`, `--conversation-cache-disk-min-tokens 2048`) and learned `--expert-profile-save` rankings on clean unload, and persists the 2-bit Clock PLE `RowCache` in sparse `BSLTPLE2` format with FNV-1a checksum + 64 KiB pack-header fingerprint (`80.9 MB / 520 ms -> ~3 MB / 10 ms` per unload).
 
 ### Open Ideas for Contributors

@@ -51,8 +51,7 @@ From an environment initialized with VS 2022 x64 (`vcvars64.bat`) and CUDA 13 on
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=qwen4exp
 cmake --build build
 
-python -m venv .venv
-.venv\Scripts\pip install -r requirements.txt
+uv sync --locked --inexact
 ```
 
 *(Note: if the user wants to run other Basalt architectures such as `gemma4`, `qwen35`, or `deepseek41` in addition to Qwen4-35B-A3B, pass `-DBASALT_MODELS=all` instead of `qwen4exp`.)*
@@ -68,10 +67,10 @@ Create an NVMe conversation cache directory (e.g. `cache\qwen-conv`).
 ### 16 GB VRAM + 32 GB+ System RAM (Primary Target — RTX 5080 / RTX 5070 Ti with `Qwen4 Unbound 1.4 NVFP4`)
 ```text
 --max-running 1 --max-context 262144 --kv nvfp4 --ple-io direct --drafter dflash2
---ram-reserve-mib 1536 --reasoning-effort low --temperature 0.2 --top-p 0.85 --vision dynamic
---vram-reserve-mib 1200 --resident-budget-gib 8.75 --checkpoint-pool-mib 384
+--ram-reserve-mib 3072 --reasoning-effort low --temperature 0.2 --top-p 0.85 --vision dynamic
+--vram-reserve-mib 2048 --resident-budget-gib 4.75 --checkpoint-pool-mib 256
 --conversation-cache-mib 0 --conversation-cache-disk-mib 16384 --conversation-cache-disk-min-tokens 2048
---conversation-cache-dir <ABS_PATH_TO_CONV_CACHE> --conversation-cache-disk-queue-mib 3072
+--conversation-cache-dir <ABS_PATH_TO_CONV_CACHE> --conversation-cache-disk-queue-mib 2176
 --expert-profile <ABS_PATH_TO_CONV_CACHE>\unbound14-expert.prof
 --expert-profile-save <ABS_PATH_TO_CONV_CACHE>\unbound14-expert.prof
 ```
@@ -86,14 +85,8 @@ Create an NVMe conversation cache directory (e.g. `cache\qwen-conv`).
 
 ## Step 5: Configure Mode B (On-Demand Gate) & OpenCode (If Requested)
 
-- **On-Demand Gate (`tools/windows_16gb_gate/`):**
-  1. Compile both the native `nvml.dll` C# gate and persistence adapter using Windows's built-in compiler (zero extra installs):
-     `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize+ /out:qwen-gate.exe tools\windows_16gb_gate\qwen-gate.cs`
-     `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize+ /out:basalt-engine-msi4.exe tools\windows_16gb_gate\basalt-engine-msi4.cs`
-  2. Set `BASALT_DIR` to the repo/bundle directory (or edit the default path in `basalt-engine-msi4.cs` before compiling).
-  3. Copy `tools\windows_16gb_gate\qwen-gate.example.cfg` to `qwen-gate.cfg` beside `qwen-gate.exe`, update `engine=`, `model=`, `log_dir=`, and `--conversation-cache-dir` / `--expert-profile(-save)` to the user's real paths, and register a user logon Scheduled Task (or startup shortcut) if desired.
-- **OpenCode / T3 Code Integration:**
-  - Merge the `local` provider block from `tools\windows_16gb_gate\opencode.example.json` into `%USERPROFILE%\.config\opencode\opencode.json` (backing up any existing file first!). Keep **one single model entry** (`qwen4`) with `"reasoning": true` and `"variants"` (`none`, `low`, `high`, `max`) so T3 Code and OpenCode expose their native **Reasoning** effort selector cleanly.
+- Compile `qwen-gate.cs` with `desktop.cs` and use [the desktop gate instructions](tools/windows_16gb_gate/README.md). Point `basalt_dir` to the runtime containing `.venv`, `serve` and `bin`. Keep the legacy MSI4 adapter only for configurations without `basalt_dir`.
+- Merge the example provider into the existing OpenCode configuration. Keep one Qwen4 entry, the context and output limits, and all five explicit effort variants. The optional workflow plugin applies to `local/qwen4` in OpenCode 2.
 
 ---
 
@@ -104,5 +97,5 @@ Create an NVMe conversation cache directory (e.g. `cache\qwen-conv`).
    - `10240 resident experts` (on 16 GB+ cards with 2.25–2.75 bpw packs) and `skipping pinned host cache complement`
    - `native embedding: kept 515 MiB in VRAM`
    - `video on, FFmpeg 8 ...` (if FFmpeg DLLs were installed)
-3. Send one short `/v1/chat/completions` test prompt (and one `POST /unload` -> `POST /load` cycle if testing direct mode, or `POST /gate/unload` if testing the gate) to confirm `ple_row_cache.bin` and `.bcs` conversation snapshots write cleanly to the SSD cache folder.
+3. Test a short request, a tool call and an image. Use a longer conversation above the disk minimum to test saving and reloading. After reload verify a prefix cache hit as well as a correct response.
 4. If running Mode B (On-Demand Gate), finish with `POST /gate/unload` so `0 MB` of VRAM is held at rest, and report the live endpoint URL and how to use it in plain language.
