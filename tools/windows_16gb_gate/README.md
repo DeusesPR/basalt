@@ -54,6 +54,7 @@ For local, single-file HTML tests, install the Python 3.12 Playwright package an
 & $csc /nologo /optimize+ /main:TestModes /out:test-modes.exe qwen-gate.cs desktop.cs test_modes.cs
 .\test-modes.exe qwen-gate.example.cfg
 python -B test_desktop.py .\qwen-gate.exe
+python -B opencode/test_playtest.py
 node opencode/test-workflow.mjs
 ```
 

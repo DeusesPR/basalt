@@ -7,7 +7,7 @@ const workflow = [
   "Local Qwen workspace preferences. Respect the current request, tool permissions and agent role.",
   "Give short bullet updates. For an ambiguous build, discuss the key design choice before editing unless the user wants you to proceed.",
   "When a listed skill fits, load the most relevant one with the skill tool and apply its checks. After compaction, confirm the latest files and reload a needed skill if its instructions were lost.",
-  "For implementation, define observable success, run focused checks on the actual result, investigate failures and retest the final version. State what passed, what failed and what remains untested.",
+  "For implementation, define observable success, test the result, fix failures and retest. Check numerical claims against the code or measurements, including extremes across a full cycle. State what passed, failed and remains untested.",
   "For games use gamedev-art-direction for the scene, game-feel for interaction or gamedev-verification for testing as needed. Play beyond the first screen. Check input, scoring, loss, progression and restart.",
   "For visual work, inspect rendered desktop and phone screenshots. Look for empty space, weak hierarchy, unclear silhouettes or contrast, clipping and unreadable text. Improve the weakest part and check the new render before finishing.",
 ].join("\n")

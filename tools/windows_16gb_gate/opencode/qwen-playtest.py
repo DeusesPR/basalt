@@ -14,6 +14,7 @@ import stat
 import struct
 import sys
 import tempfile
+import threading
 import time
 import zlib
 from pathlib import Path
@@ -294,7 +295,8 @@ def append_bounded(items: list[Any], entry: Any, limit: int = MAX_LOG_ITEMS) -> 
 
 def looks_like_uri(raw: str) -> bool:
     # e.g. "C:\foo" has a single letter before ':', whereas URLs have >=2 chars ("http:", "file:", "data:")
-    return bool(URI_LIKE_RE.match(raw.strip()))
+    path = raw.strip()
+    return path.replace("\\", "/").startswith("//") or bool(URI_LIKE_RE.match(path))
 
 
 def is_reparse_or_symlink(path: Path) -> bool:
@@ -1341,5 +1343,23 @@ def main(argv: list[str] | None = None) -> int:
     return exit_code
 
 
+def run_cli() -> int:
+    # An unresponsive renderer can block synchronous page.evaluate, including its own JS timers.
+    # Closing this CLI's pipes also tells our private Playwright driver to close its browser.
+    def stop_stalled_run() -> None:
+        try:
+            os.write(2, b"qwen-playtest: wall time exceeded. Browser output may be incomplete.\n")
+        finally:
+            os._exit(1)
+
+    timer = threading.Timer(TOTAL_WALL_TIMEOUT_S, stop_stalled_run)
+    timer.daemon = True
+    timer.start()
+    try:
+        return main()
+    finally:
+        timer.cancel()
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_cli())
