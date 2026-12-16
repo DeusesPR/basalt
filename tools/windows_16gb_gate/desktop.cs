@@ -46,9 +46,25 @@ partial class QwenGate
     string desktopMode = "off";
     bool desktopParked;
     bool parkFailed;
+    int parkedUsed;
+    DateTime retryUnload;
     int lowVramTicks;
     DateTime nextHealth;
     static Win32Exception WinError() { return new Win32Exception(Marshal.GetLastWin32Error()); }
+
+    // Match the generation and tokenizer endpoints of serve/handler.py. Keep lifecycle operations local.
+    static bool DesktopInference(string path)
+    {
+        switch (path)
+        {
+            case "/v1/chat/completions": case "/v1/completions": case "/v1/messages":
+            case "/v1/messages/count_tokens": case "/v1/responses":
+            case "/v1/v1/messages": case "/v1/v1/messages/count_tokens":
+            case "/tokenize": case "/detokenize": case "/api/v1/generate":
+            case "/api/extra/generate/stream": case "/api/extra/tokencount": return true;
+            default: return false;
+        }
+    }
 
     static string QuotePath(string path)
     {
@@ -144,6 +160,8 @@ partial class QwenGate
             state = desktopMode = "off";
             desktopParked = false;
             usedLoaded = 0;
+            parkedUsed = 0;
+            retryUnload = DateTime.MinValue;
             since = DateTime.Now;
         }
     }
@@ -193,8 +211,13 @@ partial class QwenGate
         DesktopState("stopping", "saving Qwen4 before unload: " + why);
         if (RouterAlive())
         {
-            try { DesktopPost("/unload", "{}", 345); }
-            catch (Exception e) { LogMsg("waiting for unload confirmation: " + e.Message); }
+            // One QUIT at a time. After a dropped response, poll health until the save is confirmed.
+            if (DateTime.UtcNow >= retryUnload)
+            {
+                retryUnload = DateTime.UtcNow.AddSeconds(355);
+                try { DesktopPost("/unload", "{}", 345); }
+                catch (Exception e) { LogMsg("waiting for unload confirmation: " + e.Message); }
+            }
             string health;
             if (RouterAlive() && (!HttpHealthOk(cfg.EnginePort, out health) || !Reports(health, false)))
                 throw new IOException("Waiting for Basalt to confirm unload");
@@ -205,7 +228,9 @@ partial class QwenGate
 
     bool DesktopStop(string why)
     {
-        lock (desktopLock)
+        lock (mu) { if (inflight > 0) return false; }
+        if (!Monitor.TryEnter(desktopLock, 2000)) return false;
+        try
         {
             lock (mu)
             {
@@ -215,6 +240,7 @@ partial class QwenGate
             DrainDesktop(why);
             return true;
         }
+        finally { Monitor.Exit(desktopLock); }
     }
 
     internal static string SelectMode(QwenGateConfig c, int ram, GpuSample gpu, bool force)
@@ -227,7 +253,10 @@ partial class QwenGate
                 c.NeedFreeRamMiB, required, ram, gpu.FreeMiB));
         if (!force && c.BusyLoadPercent > 0 && gpu.LoadPercent >= c.BusyLoadPercent)
             throw new BusyException("Another program is using " + gpu.LoadPercent + "% of the GPU. Retry when it is quieter.");
-        return ram >= c.FastRamMiB && gpu.FreeMiB >= c.FastVramMiB ? "fast" : "shared";
+        if (ram >= c.FastRamMiB && gpu.FreeMiB >= c.FastVramMiB) return "fast";
+        if (ram >= c.BalancedRamMiB && gpu.FreeMiB >= c.NeedFreeVramMiB &&
+            !String.IsNullOrEmpty(c.BalancedArgs)) return "balanced";
+        return "shared";
     }
 
     void ColdStart(bool force)
@@ -244,7 +273,7 @@ partial class QwenGate
         lock (mu) { desktopMode = mode; }
         DesktopState("loading", "loading Qwen4 (" + mode + "), free RAM " + ram + " MiB, VRAM " + gpu.FreeMiB + " MiB");
         Stopwatch timer = Stopwatch.StartNew();
-        StartRouter(mode == "fast" ? cfg.FastArgs : cfg.SharedArgs);
+        StartRouter(mode == "fast" ? cfg.FastArgs : mode == "balanced" ? cfg.BalancedArgs : cfg.SharedArgs);
         string health;
         while (!HttpHealthOk(cfg.EnginePort, out health))
         {
@@ -254,7 +283,7 @@ partial class QwenGate
         }
         if (!RouterAlive() || !Reports(health, false) || !health.Contains("\"basalt\""))
             throw new IOException("The private port did not return the expected unloaded Basalt health report");
-        DesktopPost("/load", "{}", cfg.LoadTimeoutSec);
+        DesktopPost("/load", "{}", Math.Max(1, cfg.LoadTimeoutSec - (int)timer.Elapsed.TotalSeconds));
         if (!RouterAlive() || !HttpHealthOk(cfg.EnginePort, out health) || !Reports(health, true))
             throw new IOException("Basalt did not confirm that Qwen4 is ready");
         gpu = ReadGpu(cfg.Smi);
@@ -283,7 +312,8 @@ partial class QwenGate
             if (!response.Replace(" ", "").Contains("\"status\":\"ok\""))
                 throw new IOException("Basalt could not apply the VRAM reserve immediately");
             GpuSample s = ReadGpu(cfg.Smi);
-            if (s.Ok) usedLoaded = s.UsedMiB;
+            if (park) parkedUsed = s.Ok ? s.UsedMiB : usedLoaded;
+            else if (s.Ok) usedLoaded = s.UsedMiB;
             lock (mu) { desktopParked = park; }
             DesktopState("ready", (park ? "parked" : "resumed") + " in " + timer.ElapsedMilliseconds
                 + " ms, free VRAM " + s.FreeMiB + " MiB");
@@ -298,7 +328,10 @@ partial class QwenGate
 
     Exception DesktopReady(bool force)
     {
-        lock (desktopLock)
+        // Let a concurrent prompt share a cold start or a short disk save. Bound the wait if a driver stalls.
+        if (!Monitor.TryEnter(desktopLock, 30000))
+            return new BusyException("Basalt is still switching state. Retry when the current operation finishes.");
+        try
         {
             try
             {
@@ -307,7 +340,8 @@ partial class QwenGate
                 if (state == "ready" && desktopParked)
                 {
                     GpuSample gpu = ReadGpu(cfg.Smi);
-                    if (!gpu.Ok || AvailRamMiB() < cfg.YieldMinRamMiB || gpu.FreeMiB < cfg.ReadyFreeVramMiB ||
+                    int restore = Math.Max(0, usedLoaded - parkedUsed);
+                    if (!gpu.Ok || AvailRamMiB() < cfg.YieldMinRamMiB || gpu.FreeMiB - restore < cfg.ReadyFreeVramMiB ||
                         (!force && cfg.BusyLoadPercent > 0 && gpu.LoadPercent >= cfg.BusyLoadPercent))
                         return new BusyException("Another application is using the reserved resources. Qwen4 is still parked.");
                     try { ResizeIdle(false); }
@@ -315,6 +349,15 @@ partial class QwenGate
                     {
                         LogMsg("resume failed: " + e.Message);
                         DrainDesktop("restart after a failed restore");
+                    }
+                    if (state == "ready")
+                    {
+                        gpu = ReadGpu(cfg.Smi);
+                        if (!gpu.Ok || gpu.FreeMiB < cfg.ReadyFreeVramMiB || AvailRamMiB() < cfg.YieldMinRamMiB)
+                        {
+                            DrainDesktop("insufficient headroom after resume");
+                            return new BusyException("Another application needs this memory. Qwen4 released it.");
+                        }
                     }
                 }
                 if (state == "off") ColdStart(force);
@@ -336,6 +379,7 @@ partial class QwenGate
                 return e;
             }
         }
+        finally { Monitor.Exit(desktopLock); }
     }
 
     void DesktopTick()

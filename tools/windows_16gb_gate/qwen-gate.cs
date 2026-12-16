@@ -21,7 +21,9 @@ class QwenGateConfig
     public string Args = "";
     public string BasaltDir = "";
     public string FastArgs = "";
+    public string BalancedArgs = "";
     public string SharedArgs = "";
+    public int BalancedRamMiB = 15360;
     public int FastRamMiB = 17408;
     public int FastVramMiB = 14900;
     public int ReadyFreeVramMiB = 1536;
@@ -71,6 +73,8 @@ class QwenGateConfig
                 case "args": c.Args = v; break;
                 case "basalt_dir": c.BasaltDir = v; break;
                 case "fast_args": c.FastArgs = v; break;
+                case "balanced_args": c.BalancedArgs = v; break;
+                case "balanced_ram_mib": if (int.TryParse(v, out iv)) c.BalancedRamMiB = iv; break;
                 case "shared_args": c.SharedArgs = v; break;
                 case "fast_ram_mib": if (int.TryParse(v, out iv)) c.FastRamMiB = iv; break;
                 case "fast_vram_mib": if (int.TryParse(v, out iv)) c.FastVramMiB = iv; break;
@@ -803,11 +807,17 @@ partial class QwenGate
             cpuL = cpuLayers;
             bud = cfg.VramBudgetMiB;
             ceil = cfg.VramCeilingMiB;
+            if (cfg.Direct && s.Ok)
+            {
+                bud = Math.Max(0, s.TotalMiB - (parked ? cfg.ParkFreeVramMiB : cfg.ReadyFreeVramMiB));
+                ceil = Math.Max(0, s.TotalMiB - cfg.YieldFreeVramMiB);
+            }
         }
         StringBuilder sb = new StringBuilder(384);
         sb.Append("{\"cpuExpertLayers\":").Append(cpuL)
           .Append(",\"gpu\":{\"loadPercent\":").Append(s.LoadPercent)
           .Append(",\"totalMiB\":").Append(s.TotalMiB)
+          .Append(",\"freeMiB\":").Append(s.FreeMiB)
           .Append(",\"usedMiB\":").Append(s.UsedMiB).Append("}")
           .Append(",\"memoryMode\":\"").Append(JsonEscape(mode)).Append("\"")
           .Append(",\"parked\":").Append(parked ? "true" : "false")
@@ -968,17 +978,19 @@ partial class QwenGate
                 if (method != "POST") { WriteApiError(cs, 405, "Method Not Allowed", "method", "use POST"); return; }
                 bool force = Array.IndexOf(query.Split('&'), "force=1") >= 0;
                 lock (mu) { inflight++; }
-                Exception err;
+                Exception err = null;
                 try { err = EnsureLoaded(force); }
-                finally { lock (mu) { inflight--; lastUse = DateTime.Now; } }
+                finally { lock (mu) { inflight--; if (err == null) lastUse = DateTime.Now; } }
                 if (err != null) { WriteApiError(cs, 503, "Service Unavailable", "not_loaded", err.Message); return; }
                 WriteHttpJson(cs, 200, "OK", StatusJson());
                 return;
             }
-            if (method == "GET" && (path == "/v1/models" || path == "/models"))
+            if (method == "GET" && (path == "/v1/models" || path == "/models" ||
+                path == "/v1/models/" + cfg.Alias || path == "/models/" + cfg.Alias))
             {
-                string mjson = "{\"object\":\"list\",\"data\":[{\"id\":\"" + JsonEscape(cfg.Alias) + "\",\"object\":\"model\",\"owned_by\":\"local\"}]}";
-                WriteHttpJson(cs, 200, "OK", mjson);
+                string model = "{\"id\":\"" + JsonEscape(cfg.Alias) + "\",\"object\":\"model\",\"owned_by\":\"local\"}";
+                bool list = path == "/v1/models" || path == "/models";
+                WriteHttpJson(cs, 200, "OK", list ? "{\"object\":\"list\",\"data\":[" + model + "]}" : model);
                 return;
             }
             if (path == "/health")
@@ -989,11 +1001,30 @@ partial class QwenGate
                 return;
             }
 
+            // Discovery, stray probes and typos must never boot a 35B model or refresh its idle timer.
+            bool active = !cfg.Direct || (method == "POST" && DesktopInference(path));
+            bool metadata = false;
+            if (!active)
+            {
+                lock (mu)
+                {
+                    metadata = state == "ready" && method == "GET" &&
+                        (path == "/v1/status" || path == "/metrics" || path == "/props" || path == "/api/health");
+                    if (metadata) inflight++;
+                }
+                if (!metadata)
+                {
+                    DiscardSmallBody(cs, hdrText, reqBuf, totalRead - hdrEnd);
+                    WriteApiError(cs, 404, "Not Found", "not_found", "Unknown or inactive endpoint");
+                    return;
+                }
+            }
             // Proxied request: ensure engine is loaded, then transparently forward exact bytes + stream response
-            lock (mu) { inflight++; }
+            if (active) lock (mu) { inflight++; }
+            bool admitted = false;
             try
             {
-                Exception lerr = EnsureLoaded(false);
+                Exception lerr = active ? EnsureLoaded(false) : null;
                 if (lerr != null)
                 {
                     string kind = (lerr is BusyException) ? "gpu_busy" : "not_loaded";
@@ -1002,6 +1033,7 @@ partial class QwenGate
                     return;
                 }
 
+                admitted = active;
                 using (TcpClient backend = new TcpClient())
                 {
                     backend.NoDelay = true;
@@ -1052,7 +1084,7 @@ partial class QwenGate
             }
             finally
             {
-                lock (mu) { inflight--; lastUse = DateTime.Now; }
+                lock (mu) { inflight--; if (admitted) lastUse = DateTime.Now; }
             }
         }
         catch { }

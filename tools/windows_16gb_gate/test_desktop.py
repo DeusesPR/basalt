@@ -67,6 +67,8 @@ def server():
                 time.sleep(.15)
                 (root / "loaded").touch()
             elif self.path == "/unload":
+                with open(root / "unloads", "a") as f:
+                    f.write("save\n")
                 (root / "draining").touch()
                 wait_until(lambda: not (root / "hold_save").exists(), 20)
                 (root / "loaded").unlink(missing_ok=True)
@@ -139,6 +141,10 @@ park_free_vram_mib=6528
         wait_until(lambda: not unused(port))
         assert request("health")["engine"] == "off"
         assert request("v1/models")["data"][0]["id"] == "qwen4"
+        assert request("v1/models/qwen4")["id"] == "qwen4"
+        request("metrics", code=404)
+        request("v1/unrecognized", {}, 404)
+        request("v1/chat/completions", code=404)
         assert unused(backend) and not (root / "boots").exists()
         with ThreadPoolExecutor(4) as pool:
             (root / "hold_answer").touch()
@@ -170,6 +176,7 @@ park_free_vram_mib=6528
             (root / "miss_health").unlink()
             wait_until(lambda: status()["state"] == "off")
             assert unused(backend)
+            assert (root / "unloads").read_text().splitlines() == ["save", "save"]
             # Refuse an occupied port without controlling or killing its listener.
             with socket.socket() as other:
                 other.bind(("127.0.0.1", backend))
