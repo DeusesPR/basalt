@@ -84,7 +84,18 @@ class Index(unittest.TestCase):
         (self.base / "sub" / "b.md").write_text("# Other\n\nzebra zebra\n")
         (self.base / "community" / "c.md").write_text("# Hidden\nzebra\n")
         (Path(self.tmp.name) / "secret.md").write_text("# Secret\n")
-        (self.base / "link.md").symlink_to(Path(self.tmp.name) / "secret.md")
+        try:
+            (self.base / "link.md").symlink_to(Path(self.tmp.name) / "secret.md")
+            self.escape_link = "link.md"
+        except OSError as e:
+            if getattr(e, "winerror", None) != 1314:
+                raise
+            import _winapi
+            outside = Path(self.tmp.name) / "outside"
+            outside.mkdir()
+            (outside / "secret.md").write_text("# Secret\n")
+            _winapi.CreateJunction(str(outside), str(self.base / "link"))
+            self.escape_link = "link/secret.md"
         self.idx = DocsIndex(self.base)
 
     def test_search_ranks_by_words_matched_and_heading_weight(self):
@@ -121,7 +132,7 @@ class Index(unittest.TestCase):
         self.assertEqual(e.exception.status, 404)
 
     def test_read_refuses(self):
-        for bad in ("../secret.md", "/etc/passwd", "a.txt", "", "link.md", "sub/../../secret.md", "community/c.md", "nope.md", "a.md\x00.md"):
+        for bad in ("../secret.md", "/etc/passwd", "a.txt", "", self.escape_link, "sub/../../secret.md", "community/c.md", "nope.md", "a.md\x00.md"):
             with self.subTest(path=bad), self.assertRaises(DocsError) as e:
                 self.idx.read(bad)
             self.assertEqual(e.exception.status, 400)
@@ -273,6 +284,7 @@ class Routes(unittest.TestCase):
         tok = ByteTokenizer()
         self.svc = Service(RecordingEngine(tok, "hi", max_context=CTX), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         self.httpd = serve(self.svc, port=0)
+        self.addCleanup(self.httpd.server_close)
         self.addCleanup(self.httpd.shutdown)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
 
@@ -281,7 +293,8 @@ class Routes(unittest.TestCase):
             with urllib.request.urlopen(urllib.request.Request(self.base + path, headers=headers or {}), timeout=10) as r:
                 return r.status, json.loads(r.read())
         except urllib.error.HTTPError as e:
-            return e.code, json.loads(e.read())
+            with e:
+                return e.code, json.loads(e.read())
 
     def test_search_and_read(self):
         code, body = self.get("/api/docs/search?q=" + urllib.parse.quote("gpu-mode peer"))

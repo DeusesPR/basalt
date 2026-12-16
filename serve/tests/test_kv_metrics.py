@@ -397,28 +397,28 @@ for raw in sys.stdin:
 
 class EngineProcess(unittest.TestCase):
     def test_info_lines_feed_the_preemption_clock_and_a_read_stamps_admission(self):
-        with tempfile.TemporaryDirectory() as d:
-            script = Path(d) / "fake_engine.py"
-            script.write_text(FAKE, encoding="utf-8")
-            real = subprocess.Popen
-            with mock.patch.object(subprocess, "Popen", lambda cmd, **kw: real([sys.executable, str(script)], **kw)):
-                engine = ProcessEngine("basalt", [], log=str(Path(d) / "engine.log"))
-                self.addCleanup(engine.close)
-                stamps = {}
-                before = time.time()
-                self.assertEqual([t for t in engine.generate([1, 2, 3], 4, {}, threading.Event(), stamps=stamps)
-                                  if t is not None], [65])
-                self.assertGreaterEqual(stamps["admitted"], before)
-                first = stamps["admitted"]
-                list(engine.generate([1, 2, 3], 4, {}, threading.Event(), stamps=stamps))
-                self.assertEqual(stamps["admitted"], first)           # a later pass keeps the first read
-                deadline = time.monotonic() + 5
-                while engine.info.get("preempted") != 0 and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                self.assertEqual(engine.info["preemptions"], 1)
-                took = engine.preempts.seconds()
-                self.assertGreater(took, 0)
-                self.assertEqual(engine.preempts.seconds(), took)    # nothing preempted now: it stays
+        d = self.enterContext(tempfile.TemporaryDirectory())   # removed after engine.close: Windows cannot delete an open log
+        script = Path(d) / "fake_engine.py"
+        script.write_text(FAKE, encoding="utf-8")
+        real = subprocess.Popen
+        with mock.patch.object(subprocess, "Popen", lambda cmd, **kw: real([sys.executable, str(script)], **kw)):
+            engine = ProcessEngine("basalt", [], log=str(Path(d) / "engine.log"))
+            self.addCleanup(engine.close)
+            stamps = {}
+            before = time.time()
+            self.assertEqual([t for t in engine.generate([1, 2, 3], 4, {}, threading.Event(), stamps=stamps)
+                              if t is not None], [65])
+            self.assertGreaterEqual(stamps["admitted"], before)
+            first = stamps["admitted"]
+            list(engine.generate([1, 2, 3], 4, {}, threading.Event(), stamps=stamps))
+            self.assertEqual(stamps["admitted"], first)           # a later pass keeps the first read
+            deadline = time.monotonic() + 5
+            while engine.info.get("preempted") != 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(engine.info["preemptions"], 1)
+            took = engine.preempts.seconds()
+            self.assertGreater(took, 0)
+            self.assertEqual(engine.preempts.seconds(), took)    # nothing preempted now: it stays
 
 
 if __name__ == "__main__":
