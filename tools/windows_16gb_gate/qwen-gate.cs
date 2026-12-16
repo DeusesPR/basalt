@@ -1,11 +1,5 @@
-// qwen-gate.cs: High-speed, race-free Windows on-demand 0-VRAM GPU-sharing gate (drop-in C# .NET 4.8 + nvml.dll replacement).
-// Improvements over Go qwen-gate:
-//   1. Direct nvml.dll VRAM & GPU compute load queries (<0.2 ms) + 50 ms health polling + 0 post-load sleep (-3.5 to -4.0 s every wake-up).
-//   2. True "stopping" state (off -> loading -> ready -> stopping -> off): waits for wrapper + Local\basalt-msi4-life-<inner> / inner /health
-//      to confirm VRAM & pinned RAM are completely freed before transitioning to "off", so concurrent requests wait smoothly instead of getting 503.
-//   3. Honors yield_load_percent and busy_load_percent even when share_mode=1 so compute-heavy games/Godot/TTS trigger idle GPU yield.
-//   4. Rechecks inflight == 0 under lock before automatic idle/yield stops, properly closes Win32 Job Object handles, and preserves 100%
-//      qwen-gate.cfg & HTTP route compatibility (/gate/status, /gate/load, /gate/unload, /health, /v1/models, streaming SSE proxy).
+// Windows on-demand gate. Compile together with desktop.cs. A configured basalt_dir selects the
+// direct local server. Older configurations can still point engine at the separate MSI4 adapter.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -25,6 +19,16 @@ class QwenGateConfig
     public string Model = "";
     public string Alias = "qwen4";
     public string Args = "";
+    public string BasaltDir = "";
+    public string FastArgs = "";
+    public string SharedArgs = "";
+    public int FastRamMiB = 17408;
+    public int FastVramMiB = 14900;
+    public int ReadyFreeVramMiB = 1536;
+    public int YieldFreeVramMiB = 1024;
+    public int ParkSeconds = 0;
+    public int ParkFreeVramMiB = 6144;
+    public bool Direct { get { return !string.IsNullOrEmpty(BasaltDir); } }
     public string Smi = @"C:\Windows\System32\nvidia-smi.exe";
     public string LogDir = @"C:\LocalAI\logs";
     public int IdleMinutes = 5;
@@ -65,6 +69,15 @@ class QwenGateConfig
                 case "model": c.Model = v; break;
                 case "alias": c.Alias = v; break;
                 case "args": c.Args = v; break;
+                case "basalt_dir": c.BasaltDir = v; break;
+                case "fast_args": c.FastArgs = v; break;
+                case "shared_args": c.SharedArgs = v; break;
+                case "fast_ram_mib": if (int.TryParse(v, out iv)) c.FastRamMiB = iv; break;
+                case "fast_vram_mib": if (int.TryParse(v, out iv)) c.FastVramMiB = iv; break;
+                case "ready_free_vram_mib": if (int.TryParse(v, out iv)) c.ReadyFreeVramMiB = iv; break;
+                case "yield_free_vram_mib": if (int.TryParse(v, out iv)) c.YieldFreeVramMiB = iv; break;
+                case "park_seconds": if (int.TryParse(v, out iv)) c.ParkSeconds = Math.Max(0, iv); break;
+                case "park_free_vram_mib": if (int.TryParse(v, out iv)) c.ParkFreeVramMiB = iv; break;
                 case "nvidia_smi": c.Smi = v; break;
                 case "log_dir": c.LogDir = v; break;
                 case "idle_minutes": if (int.TryParse(v, out iv)) c.IdleMinutes = iv; break;
@@ -100,7 +113,7 @@ struct GpuSample
 
 class BusyException : Exception { public BusyException(string msg) : base(msg) { } }
 
-class QwenGate
+partial class QwenGate
 {
     [StructLayout(LayoutKind.Sequential)]
     struct NvmlMemory { public ulong Total; public ulong Free; public ulong Used; }
@@ -302,6 +315,7 @@ class QwenGate
         {
             HttpWebRequest r = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + "/health");
             r.Method = "GET";
+            r.Proxy = null;
             r.Timeout = 1500;
             r.ReadWriteTimeout = 1500;
             r.KeepAlive = false;
@@ -311,6 +325,11 @@ class QwenGate
                 body = sr.ReadToEnd();
                 return (int)resp.StatusCode == 200;
             }
+        }
+        catch (WebException e)
+        {
+            if (e.Response != null) e.Response.Dispose();
+            return false;
         }
         catch { return false; }
     }
@@ -432,6 +451,7 @@ class QwenGate
 
     Exception EnsureLoaded(bool force)
     {
+        if (cfg.Direct) return DesktopReady(force);
         while (true)
         {
             ManualResetEvent waitLoad = null;
@@ -697,6 +717,12 @@ class QwenGate
         while (true)
         {
             Thread.Sleep(cfg.CheckSeconds * 1000);
+            if (cfg.Direct)
+            {
+                try { DesktopTick(); }
+                catch (Exception e) { LogMsg("desktop check: " + e.Message); }
+                continue;
+            }
             bool ready;
             int inf;
             DateTime last;
@@ -762,8 +788,12 @@ class QwenGate
         string st, sn, rsn;
         int inf, idleM, cpuL, bud, ceil;
         bool share;
+        string mode;
+        bool parked;
         lock (mu)
         {
+            mode = desktopMode;
+            parked = desktopParked;
             st = state;
             sn = since.ToString("yyyy-MM-ddTHH:mm:sszzz", CultureInfo.InvariantCulture);
             inf = inflight;
@@ -779,6 +809,8 @@ class QwenGate
           .Append(",\"gpu\":{\"loadPercent\":").Append(s.LoadPercent)
           .Append(",\"totalMiB\":").Append(s.TotalMiB)
           .Append(",\"usedMiB\":").Append(s.UsedMiB).Append("}")
+          .Append(",\"memoryMode\":\"").Append(JsonEscape(mode)).Append("\"")
+          .Append(",\"parked\":").Append(parked ? "true" : "false")
           .Append(",\"idleMinutes\":").Append(idleM)
           .Append(",\"inflight\":").Append(inf)
           .Append(",\"last\":\"").Append(JsonEscape(rsn)).Append("\"")
@@ -837,6 +869,28 @@ class QwenGate
         return -1;
     }
 
+    // On Windows closing over an unread POST can reset the socket before the
+    // client receives the JSON. Never wait for an unbounded body on a refusal.
+    static void DiscardSmallBody(NetworkStream stream, string header, byte[] buffer, int received)
+    {
+        long left = ParseContentLength(header) - received;
+        if (left <= 0 || left > 65536 || IsChunked(header) ||
+            header.IndexOf("\r\nExpect:", StringComparison.OrdinalIgnoreCase) >= 0) return;
+        int timeout = stream.ReadTimeout;
+        try
+        {
+            stream.ReadTimeout = 2000;
+            while (left > 0)
+            {
+                int read = stream.Read(buffer, 0, (int)Math.Min(left, buffer.Length));
+                if (read == 0) break;
+                left -= read;
+            }
+        }
+        catch (IOException) { }
+        finally { stream.ReadTimeout = timeout; }
+    }
+
     public void HandleClient(object obj)
     {
         TcpClient client = (TcpClient)obj;
@@ -877,22 +931,42 @@ class QwenGate
             if (qi >= 0) { path = rawUrl.Substring(0, qi); query = rawUrl.Substring(qi + 1); }
             if (path.Length > 1 && path.EndsWith("/")) path = path.TrimEnd('/');
 
+            bool loadControl = path == "/gate/load" || cfg.Direct && (path == "/load" || path == "/v1/load" || path == "/models/load");
+            bool unloadControl = path == "/gate/unload" || cfg.Direct && (path == "/unload" || path == "/v1/unload" || path == "/models/unload");
+            if (loadControl || unloadControl || path == "/gate/status" || path == "/health")
+                DiscardSmallBody(cs, hdrText, reqBuf, totalRead - hdrEnd);
             if (path == "/gate/status")
             {
                 WriteHttpJson(cs, 200, "OK", StatusJson());
                 return;
             }
-            if (path == "/gate/unload")
+            if (unloadControl)
             {
                 if (method != "POST") { WriteApiError(cs, 405, "Method Not Allowed", "method", "use POST"); return; }
-                StopEngine("asked to", false);
+                if (cfg.Direct)
+                {
+                    try
+                    {
+                        if (!DesktopStop("manual unload"))
+                        {
+                            WriteApiError(cs, 409, "Conflict", "busy", "A request is active. Retry when it finishes.");
+                            return;
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        WriteApiError(cs, 503, "Service Unavailable", "stopping", e.Message);
+                        return;
+                    }
+                }
+                else StopEngine("asked to", false);
                 WriteHttpJson(cs, 200, "OK", StatusJson());
                 return;
             }
-            if (path == "/gate/load")
+            if (loadControl)
             {
                 if (method != "POST") { WriteApiError(cs, 405, "Method Not Allowed", "method", "use POST"); return; }
-                bool force = query.Contains("force=1");
+                bool force = Array.IndexOf(query.Split('&'), "force=1") >= 0;
                 lock (mu) { inflight++; }
                 Exception err;
                 try { err = EnsureLoaded(force); }
@@ -923,6 +997,7 @@ class QwenGate
                 if (lerr != null)
                 {
                     string kind = (lerr is BusyException) ? "gpu_busy" : "not_loaded";
+                    DiscardSmallBody(cs, hdrText, reqBuf, totalRead - hdrEnd);
                     WriteApiError(cs, 503, "Service Unavailable", kind, lerr.Message);
                     return;
                 }
@@ -1038,10 +1113,15 @@ class QwenGate
 
     static int Main(string[] args)
     {
-        InitJob();
         string exeDir = Path.GetDirectoryName(Process.GetCurrentProcess().MainModule.FileName);
         string cfgPath = args.Length > 0 ? args[0] : Path.Combine(exeDir, "qwen-gate.cfg");
         QwenGateConfig cfg = QwenGateConfig.Load(cfgPath);
+        if (!cfg.Direct) InitJob();
+        else
+        {
+            Environment.SetEnvironmentVariable("PYTHONUTF8", "1");
+            Environment.SetEnvironmentVariable("PYTHONDONTWRITEBYTECODE", "1");
+        }
 
         try { Directory.CreateDirectory(cfg.LogDir); } catch { }
         s_logPath = Path.Combine(cfg.LogDir, "qwen-gate.log");
@@ -1066,6 +1146,8 @@ class QwenGate
             int.TryParse(cfg.Listen.Substring(colon + 1), out listenPort);
         }
         IPAddress bindIp = (hostStr == "0.0.0.0" || hostStr == "*") ? IPAddress.Any : IPAddress.Parse(hostStr);
+        if (cfg.Direct && !IPAddress.IsLoopback(bindIp))
+            throw new InvalidOperationException("Desktop mode requires a loopback listener.");
 
         TcpListener listener;
         try
