@@ -144,6 +144,11 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
     }
     const int64_t extra = file_backed ? pool_headroom() : 0;
     if (reserve > ((INT64_MAX - extra) >> 20)) { e = "VRAM: reserve is too large"; return false; }
+    if (file_backed) {
+        // KV growth and prompt loans must honor the same reserve, even if a resize partly succeeds.
+        if (!bare && (uint64_t) reserve > (total_b >> 20)) { e = "VRAM: reserve exceeds card capacity"; return false; }
+        file_vram_hold_mib = bare ? 0 : reserve;
+    }
     const int64_t want_free = ((int64_t) reserve << 20) + extra, mapped = xcache.mapped_bytes();
     const int64_t before = xcache.slots();
     // what stays at least: the prompt path's smallest loan (256 tokens) and the 128 slots it must leave
@@ -261,7 +266,6 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
                               (double) src.homes_bytes() / 1048576.0, (long long) std::min<int64_t>(loan_from, live));
         }
     }
-    if (file_backed) file_vram_hold_mib = bare ? 0 : reserve;
     relend();
     basalt::core::gpu_mem_info(&free_b, &total_b);
     // a SLEEP asks for all the cache can give: the reserve it passes for that is no figure to print

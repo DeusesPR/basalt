@@ -175,7 +175,7 @@ void Engine::warm_batch_graphs() {
     basalt::core::gpu_mem_info(&f0, &total_b);
     // the graphs take at most the VRAM the start set aside for them (Options::window_graph_bytes), and leave the reserve
     // and the pool's graph headroom free
-    const int64_t keep = ((int64_t) o.vram_reserve_mib << 20) + (int64_t) kGraphHeadroom;
+    const int64_t keep = (effective_reserve_mib() << 20) + (int64_t) kGraphHeadroom;
     int64_t step = 8ll << 20;   // the next count's graphs: the largest so far
     int n = 0, last = 0;
     std::string err;

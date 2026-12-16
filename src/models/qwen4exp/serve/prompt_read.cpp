@@ -294,7 +294,7 @@ uint64_t Engine::read_room_wanted(int64_t tokens) {
     // the held region goes back before a bigger one is taken (lend), so its bytes count as free
     const uint64_t free_now = (uint64_t) free_b + (p.own != nullptr ? p.own_bytes : 0);
     static constexpr uint64_t kOwnMarginExclusive = 128ull << 20;
-    const uint64_t floor = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) +
+    const uint64_t floor = ((uint64_t) std::max<int64_t>(0, effective_reserve_mib()) << 20) +
                            (uint64_t) pool_headroom() + kOwnMarginExclusive;
     return own_buffers_fit(free_now, floor, need) ? 0 : floor + need - std::min<uint64_t>(free_now, floor + need);
 }
@@ -364,7 +364,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         if (basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess) {
             static constexpr uint64_t kOwnMarginExclusive = 128ull << 20;
             const uint64_t free_now = (uint64_t) fb + (p0.own != nullptr ? p0.own_bytes : 0);
-            const uint64_t floor = ((uint64_t) std::max<int64_t>(0, rt_.o.vram_reserve_mib) << 20) +
+            const uint64_t floor = ((uint64_t) std::max<int64_t>(0, rt_.effective_reserve_mib()) << 20) +
                                    (uint64_t) rt_.pool_headroom() + kOwnMarginExclusive;
             const int64_t own_cap = engine_local::biggest_chunk(cap, [&](int64_t t) {
                 return own_buffers_fit(free_now, floor, basalt::prefill::Prefill::bytes_needed(rt_.g, *p0.ses, t));
@@ -411,7 +411,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             const uint64_t need = basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, want);
             size_t free_b = 0, total_b = 0;        // the free memory the fit test read; 0 when it did not read it
             bool mem_read = false;
-            const uint64_t reserve = (uint64_t) std::max<int64_t>(0, rt_.o.vram_reserve_mib) << 20;
+            const uint64_t reserve = (uint64_t) std::max<int64_t>(0, rt_.effective_reserve_mib()) << 20;
             // the headroom the slots' cells and any other allocation need while the read runs
             static constexpr uint64_t kOwnMarginExclusive = 128ull << 20;
             const uint64_t own_floor = reserve + (beside_ ? rt_.kOwnHeadroom
