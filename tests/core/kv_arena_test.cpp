@@ -6,11 +6,13 @@
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstdio>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -22,7 +24,10 @@ int fail(const char* what, const std::string& err = "") {
 
 size_t free_vram() {
     size_t f = 0, t = 0;
-    basalt::core::gpu_mem_info(&f, &t);
+    // On WDDM the board-wide NVML sample can trail a new mapping, even after
+    // synchronization. Compare changes to the CUDA budget of this process instead.
+    const auto rc = basalt::platform::gpu_memory_pages() ? cudaMemGetInfo(&f, &t) : basalt::core::gpu_mem_info(&f, &t);
+    if (rc != cudaSuccess) throw std::runtime_error("reading GPU memory failed");
     return f;
 }
 
