@@ -1,143 +1,121 @@
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
+# Basalt — 16 GB Blackwell Windows Edition
 
-> **Windows 16 GB RTX 5080 / 5070 Ti Edition (`msi-5080` fork):** Run **Qwen4-35B-A3B** (including uncensored STQ packs) **100% on a single 16 GB Blackwell GPU** up to **262,144 tokens of context** at **340–660 tok/s**, while cutting Basalt's Windows host RAM footprint from **12–13 GiB down to 2.7 GiB (`0 MiB` locked)**, restoring **40k+ token coding sessions from SSD in 0.36 s** across on-demand GPU unloads, and supporting **Deep Think + NVDEC Video**. Full benchmarks, architecture changes, and setup guide: **[WINDOWS-16GB-RTX50.md](WINDOWS-16GB-RTX50.md)** · On-demand GPU-sharing gate & wrapper: **[tools/windows_16gb_gate/](tools/windows_16gb_gate/)**.
+Run **Qwen4-35B-A3B** (35B Mixture-of-Experts, 3B active, standard or uncensored/abliterated) **100% on a single 16 GB NVIDIA Blackwell GPU (RTX 5080 / RTX 5070 Ti)** on Windows 11 at **340–660 tokens/s** up to **262,144 tokens of context**, while holding only **2.7 GiB of system RAM (`0 MiB` locked)**.
 
-Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4** and **GLM-5.3-Flash**. It runs
-on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
-(Arm64, sm_121), with what does not fit in VRAM
-(the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs. Website: [basalt.jgulfo.com](https://basalt.jgulfo.com).
+Includes an optional **On-Demand 0-VRAM GPU Gate** so the model uses **0 MB of graphics memory while idle**, steps aside automatically for games, ComfyUI, or audio/TTS tools, saves your live conversation to NVMe SSD before unloading, and **restores 40,000+ token coding chats in 0.36 seconds** when you come back.
 
-<p align="center"><img src="docs/img/frontend.gif" alt="The Basalt web UI while a reply streams" width="720"></p>
+---
 
-**Help wanted:** spare Blackwell compute for testing? See [Contributing](CONTRIBUTING.md#other-ways-to-help).
+## Option 1: Let Your AI Set It Up For You (Recommended)
 
-Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakYWw9G6).
+Copy and paste this prompt into **T3 Code, Claude Code, Codex, OpenCode, Cursor, or Gemini**:
 
-<p align="center">
-  <a href="https://github.com/sponsors/jesdga95"><img src="assets/donate/github.svg" height="44" alt="Sponsor on GitHub"></a>
-  <a href="https://ko-fi.com/jesdga"><img src="assets/donate/kofi.svg" height="44" alt="Support on Ko-fi"></a>
-  <a href="https://paypal.me/jesdga"><img src="assets/donate/paypal.svg" height="44" alt="Donate on PayPal"></a>
-</p>
-
-## Requirements
-
-- Linux x86-64 with AVX2, or Windows 10 1903+ x64, with an NVIDIA Blackwell GPU (compute capability 12.0) ([platforms](docs/platforms.md)).
-- Or a DGX Spark or another GB10 machine: Linux Arm64 with its integrated Blackwell GPU (12.1) ([Arm64](docs/arm64.md)).
-- Or an RTX Spark laptop: Windows on Arm with the N1X's integrated Blackwell GPU (12.1) and CUDA 13.4+ ([Arm64](docs/arm64.md#windows-on-arm)).
-- CUDA 13.
-- CMake 3.24+ and Ninja, GCC 13+ (Linux), Python 3.12+, and enough system RAM for the experts that do not fit in VRAM.
-- The prebuilt Linux archives need glibc 2.38 and a libstdc++ with `GLIBCXX_3.4.32` (GCC 13's), so they do not run on Ubuntu 22.04 (glibc 2.35). Build from source or use the container image there ([platforms](docs/platforms.md#release-archives)).
-
-## Quick start
-
-Prebuilt Linux and Windows archives for x64 and Arm64 are attached to each
-[release](https://github.com/jesdga95/basalt/releases). On Windows, put the CUDA 13 runtime and cuBLAS libraries on `PATH` before starting `basalt.exe`. See [release archive requirements](docs/platforms.md#release-archives) for the architecture-specific runtime.
-
-To build from source:
-
-```sh
-git clone https://github.com/jesdga95/basalt && cd basalt
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=all
-cmake --build build                     # bin/basalt, bin/basalt-bench, bin/basalt-probe, bin/basalt-vision
-                                        # Windows: from an x64 VS 2022 prompt, an Arm64 machine from an Arm64 one
-                                        # ([platforms](docs/platforms.md#building-on-windows))
-                                        # Ninja runs one compile a CPU thread; another generator: [building](docs/building.md#the-generator)
-                                        # -DBASALT_MODELS is required: all, or the ids of the models you want, such as -DBASALT_MODELS=qwen4exp ([building](docs/building.md#building-only-some-models))
-pip install -r requirements.txt
+```text
+Clone https://github.com/DeusesPR/basalt (branch msi-5080), read AI-SETUP.md, and inspect my GPU, RAM, and installed Windows build tools.
+Before installing anything, show me what is already present vs. missing and ask me:
+1) Which Qwen4-35B-A3B .basalt model file I want (or use one I already have), and
+2) Whether I want the simple direct server or the On-Demand 0-VRAM GPU-Sharing Gate.
+Then build and configure everything, enable FFmpeg video if requested, wire it into OpenCode/my client, verify it with a quick test, and leave it clean and ready.
 ```
 
-This example uses one Blackwell card. From the Basalt folder, download the [Qwen4 NVFP4 pack](docs/models/qwen4-35b-a3b.md):
+The agent playbook in **[AI-SETUP.md](AI-SETUP.md)** walks any coding AI through hardware sizing, building, GPU sharing, SSD conversation persistence, and verification step by step.
 
-```sh
-hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models
+---
+
+## Option 2: 5-Minute Manual Quick Guide
+
+### 1. Requirements
+- **OS & Hardware:** Windows 11 x64 (or Windows 10 1903+), an NVIDIA Blackwell GPU (`sm_120`, e.g. **RTX 5080 16 GB** or **RTX 5070 Ti 16 GB**) with driver **R580+**, **32 GB RAM** recommended, and an **NVMe SSD**.
+- **Build Tools:** Visual Studio 2022 C++ x64 tools (`cl.exe`), **CUDA 13.x Toolkit**, **CMake 3.24+**, **Ninja**, and **Python 3.12**.
+
+### 2. Clone & Build (`qwen4exp` Fast Target)
+Open an **x64 Native Tools Command Prompt for VS 2022**:
+
+```bat
+git clone -b msi-5080 https://github.com/DeusesPR/basalt.git
+cd basalt
+
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=qwen4exp
+cmake --build build
+
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
 ```
 
-Put the settings in `basalt_config.json`:
+- Make sure `cudart64_13.dll`, `cublas64_13.dll`, and `cublasLt64_13.dll` from your CUDA 13 `bin` folder are either on `PATH` or copied next to `bin\basalt.exe`.
+- **Optional — Enable MP4 Video Input (GPU NVDEC):** Download the latest `win64-gpl-shared` zip from [BtbN FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases) and copy its `bin\*.dll` files (`avformat-62.dll`, `avcodec-62.dll`, `avutil-60.dll`, `swscale-9.dll`, etc.) into `bin\` beside `basalt.exe`.
 
-```json
-{
-  "version": 2,
-  "models": [{ "model": "models/Qwen4-35B-A3B-NVFP4.basalt", "alias": "qwen4", "gpu": 0, "kv": "int8", "max-context": 8192 }],
-  "server": { "port": 8080 }
-}
+### 3. Download a 16 GB-Ready Qwen4-35B-A3B Model Pack
+
+Pick **one** `.basalt` pack depending on whether you want uncensored weights + max 262k full-GPU context, or slightly higher bit-precision up to ~131k context:
+
+- **Uncensored / Abliterated (2.25 bpw, `8.58 GiB` experts — 100% GPU resident up to ~250k context on 16 GB):**
+  Download from [`svpak/Qwen4-35B-A3B-Abliterated-STQ-2.25bpw-8GB-Basalt`](https://huggingface.co/svpak/Qwen4-35B-A3B-Abliterated-STQ-2.25bpw-8GB-Basalt) on Hugging Face.
+- **Standard Calibrated STQ (2.75 bpw, `10.46 GiB` experts — 100% GPU resident up to ~131k context on 16 GB):**
+  Download `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` from [`florian862-art/Qwen4-35B-A3B-STQ-Basalt`](https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt).
+
+### 4. Run the Server
+
+#### Mode A — Direct Server (simplest)
+```bat
+mkdir cache\qwen-conv
+
+.venv\Scripts\python.exe -m serve.server ^
+  --engine-bin bin\basalt.exe ^
+  --model C:\path\to\Qwen4-35B-A3B.basalt ^
+  --host 127.0.0.1 --port 18080 --alias qwen4 ^
+  --max-running 1 --max-context 262144 --kv nvfp4 --ple-io direct --drafter mtp ^
+  --ram-reserve-mib 2048 --reasoning-effort low --vision dynamic ^
+  --vram-reserve-mib 1000 --resident-budget-gib 1 --checkpoint-pool-mib 384 ^
+  --conversation-cache-mib 0 --conversation-cache-disk-mib 16384 ^
+  --conversation-cache-dir cache\qwen-conv --conversation-cache-disk-queue-mib 1024
 ```
+Your OpenAI- & Anthropic-compatible API is now live at `http://127.0.0.1:18080/v1` (web UI at `http://127.0.0.1:18080/`).
 
-```sh
-bin/basalt serve --config basalt_config.json
-```
+#### Mode B — On-Demand 0-VRAM GPU-Sharing Gate (best for daily desktop / gaming / audio / ComfyUI PCs)
+Keeps **0 MB of VRAM** in use until a request arrives, automatically yields the GPU when another app needs it, and flushes your active chat to SSD before unloading so long sessions resume in `<0.4 s`:
+- Follow **[tools/windows_16gb_gate/README.md](tools/windows_16gb_gate/README.md)** (includes the Go gate source, zero-dependency C# persistence wrapper compiled with Windows's built-in `csc.exe`, and `qwen-gate.example.cfg`).
 
-On Windows, start it with `.\bin\basalt.exe serve --config basalt_config.json`. The console logs `loaded` when the weights are ready. A client can check the `loaded` field at `http://127.0.0.1:8080/health`.
+### 5. Connect to T3 Code / OpenCode
+Copy **[tools/windows_16gb_gate/opencode.example.json](tools/windows_16gb_gate/opencode.example.json)** into `%USERPROFILE%\.config\opencode\opencode.json` (adjust `baseURL` to `:18080/v1` for Mode A or `:19090/v1` for Mode B).
+- Gives you **one clean `Qwen4 35B Uncensored (local)`** entry with T3 Code / OpenCode's native **Reasoning** dropdown (`Default`, `None`, `Low`, `High`, `Max`), tool calls, images, and MP4 video input.
 
-Send the first message with the OpenAI-compatible API:
+---
 
-```sh
-curl -sS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the word ready."}],"max_tokens":32,"reasoning_effort":"none"}'
-```
+## Measured Benchmarks (RTX 5080 16 GB @ 360 W · Ryzen 9 9900X · 32 GB DDR5 · NVMe SSD)
 
-In PowerShell:
+Tested on `Qwen4-35B-A3B` STQ 2.25 bpw (`23.75 GiB` pack, `262,144` max context, `--kv nvfp4`, greedy parity verified across all prompt, tool, vision, and video checks):
 
-```powershell
-$body = '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the word ready."}],"max_tokens":32,"reasoning_effort":"none"}'
-(Invoke-RestMethod -Uri 'http://127.0.0.1:8080/v1/chat/completions' -Method Post -ContentType 'application/json' -Body $body).choices[0].message.content
-```
+| Metric | `llama.cpp` (`UD-IQ2_XS`) | Stock Basalt v0.7.3 (8 GB cap) | This Edition (`msi-5080`) |
+|---|---:|---:|---:|
+| **Python / Rust coding speed** | 123 tok/s | 223 tok/s | **340–490 tok/s** |
+| **Reasoning & tool-call speed** | ~120 tok/s | ~260–380 tok/s | **454–660 tok/s** |
+| **26,000-token code file read (TTFT)** | ~35 s | ~7.8 s | **4.7 s** |
+| **System RAM held (`basalt.exe` working set)** | 17.1 GiB | 12.8 GiB (~8.8 GiB locked) | **2.7 GiB** (`2.4 GiB` private, **`0 MiB` locked**) |
+| **Under 10 GiB extra RAM pressure** | Severe paging slowdown | Stops requests (`RAM low` guard) | **Keeps answering at 226–319 tok/s** |
+| **Cold start to ready** | 94.0 s | 27–40 s | **11.3–13.0 s** |
+| **Resume 40,616-token chat after full GPU unload** | ~50.3 s (lost chat) | ~11.3 s (lost chat) | **0.36 s** (**24× faster**, lossless SSD restore) |
+| **First picture read (`vision` / 2048×2048)** | — | ~10.1 s | **1.45 s / 1.85 s** (0 MB VRAM held at rest) |
+| **MP4 Video analysis (FFmpeg 8.1 NVDEC)** | No | Off without DLLs | **On (~2.0 s)** |
 
-See [configuration](docs/configuration/index.md) and [example configurations](docs/configuration/examples.md) for other context sizes and multi-GPU setups.
+---
 
-## Models
+## What Changed Under the Hood (and Ideas to Push Further)
 
-| Model | Context | Drafter | Images | Pack | Precision |
-|---|---|---|---|---|---|
-| [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md) | 262K, longer with YaRN | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | [precision](docs/precision/qwen38-flash-next.md) |
-| [DeepSeek-V4.1-Flash](docs/models/deepseek41.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt) ([STQ](docs/models/deepseek41.md#community-stq-packs)) | [precision](docs/precision/deepseek41.md) |
-| [Qwen3.8-27B](docs/models/qwen38-27b.md) | 262K | DFlash 2 | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt) | [precision](docs/precision/qwen38-27b.md) |
-| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | DFlash 2, MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) ([STQ](docs/models/qwen4-35b-a3b.md#community-stq-packs)) | [precision](docs/precision/qwen4-35b-a3b.md) |
-| [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md) | 262K | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) | [precision](docs/precision/qwen36-35b-a3b.md) |
-| [Hy4-flash](docs/models/hy4-flash.md) | 1M | DFly2 | yes | [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt) ([hybrids](docs/models/hy4-flash.md#community-hybrid-packs)) | [precision](docs/precision/hy4-flash.md) |
-| [Inkling 2 Mini](docs/models/inkling2.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt) | [precision](docs/precision/inkling2.md) |
-| [ERNIE-5.5-Flash](docs/models/ernie55.md) | 1M | DSpark | no | [Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt) | [precision](docs/precision/ernie55.md) |
-| [Gemma 4](docs/models/gemma4.md) | 262K | assistant drafter | 26B A4B and 31B | [Hugging Face](https://huggingface.co/jesdga/Gemma-4-Basalt) | [precision](docs/precision/gemma4.md) |
-| [GLM-5.3-Flash](docs/models/glm-5-3-flash.md) | the pack's own | next-n, off by default | no | [convert from Unsloth's GGUFs](docs/models/glm-5-3-flash.md#pack) | [precision](docs/models/glm-5-3-flash.md#against-the-bf16-reference) |
+### Implemented in `msi-5080`
+1. **Parallel File-Order Cached Windows Loader (`src/core/loader.cpp`):** Replaces serialized NTFS unbuffered mapped reads with multi-threaded file-order buffered reads (loads 11.6 GiB of GPU weights in ~6.3 s while letting Windows reclaim file-cache pages freely).
+2. **Zero Pinned Host Complement at 100% GPU Residency (`src/models/qwen4exp/load/`):** Moves the `515 MiB` Q8_0 token embedding to VRAM, streams the `864 MiB` vision tower per image instead of pinning it in RAM, trims the checkpoint ring (`--checkpoint-pool-mib 384`), and skips the `1.00 GiB` CUDA-pinned host backup whenever all `10,240` experts fit in VRAM.
+3. **Exclusive Own-First Prompt Buffers & Parallel `Loader` Refills (`src/models/qwen4exp/serve/`):** Allocates short/medium prompt buffers directly in free VRAM (`0` borrowed expert slots, `2×` faster short-prompt TTFT) and refills large image/long-prompt loans via the multi-threaded file-order `Loader` (`10.1 s -> 1.45 s` image latency).
+4. **Fast Start-Up & Warm Lazy Router:** Disk-caches `--list-flags` and `--gpu-plan` in `~/.cache/basalt/`, defers startup dummy 2048×2048 vision encode (`stage_meta`), drops duplicate home-session `1..8` solo CUDA graphs (`+48 MiB` VRAM), and replaces 100k random startup PLE reads with a 1,025-token repeating warm-up.
+5. **Lossless Exit Conversation Flush & Persistent 2-Bit Clock PLE Cache:** Flushes trailing conversation tokens with `stale = 1` on clean unload (`POST /unload` / `QUIT`) and persists the `77.1 MiB` hot PLE `RowCache` (`ple_row_cache.bin`) across unloads.
 
-Every model reads documents (PDF, text), and its drafter is on by default unless the table says otherwise.
+### Open Ideas for Contributors
+- **Unified Elastic VRAM "Soft-Park" (`POST /v1/vram` + Elastic KV):** Lend ~8 GiB of `xcache` back to other GPU apps in `<50 ms` without unloading, once capacity accounting across `128 MiB` head segments and dynamic vision own-VRAM fallback are unified.
+- **Native `nvml.dll` Gate:** Replace `nvidia-smi` polling sleeps in `qwen-gate` with direct `nvml.dll` calls to shave ~3.5 s more off cold gate wake-ups (`~11.7 s -> ~8.2 s`).
+- **Community ~2.65–2.75 bpw Uncensored STQ Pack:** Use the remaining ~2.0 GiB of free VRAM headroom at 131k context to cut routed-expert quantization rounding error by ~30% at the exact same full-GPU speed.
 
-STQ-Trellis (`v8`) packs use mixed-bitrate per-expert trellis quantization (1.50 to 4.00 bpw) for smaller VRAM/RAM footprints; supported for DeepSeek-V4.1-Flash (single GPU and two-GPU `--gpu-mode split`, with lower KLD at matched size) and Qwen4-35B-A3B (single GPU), with `--gpu-mode peer` and further models to follow.
+---
 
-All models compared, with each one's context limit, flags and cards: [models](docs/models/index.md).
+## License & Credits
 
-## Video
-
-Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B read video; DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4 and GLM-5.3-Flash do not. A video is named like an image in a chat message, and needs
-`--vision` and FFmpeg on the machine. Flash-Next decodes frames on the GPU with NVDEC; the 27B decodes them on the CPU.
-How a request names a video, and the limits: [video](docs/running.md#video).
-
-## Documentation
-
-- **Run:** [running](docs/running.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
-  [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
-  [documents](docs/configuration/documents.md),
-  [diagnostics](docs/configuration/diagnostics.md), [basalt-probe](docs/probe.md), [platforms](docs/platforms.md).
-- **Models:** [models](docs/models/index.md), [Flash-Next](docs/models/qwen38-flash-next.md), [DeepSeek](docs/models/deepseek41.md),
-  [Qwen3.8-27B](docs/models/qwen38-27b.md), [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md), [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md), [Hy4-flash](docs/models/hy4-flash.md), [Inkling 2 Mini](docs/models/inkling2.md),
-  [ERNIE-5.5-Flash](docs/models/ernie55.md), [Gemma 4](docs/models/gemma4.md),
-  [the `.basalt` file](docs/model-file.md), [file format changes](docs/basalt-file-changelog.md).
-- **Quality:** [precision](docs/precision/index.md), [method](docs/precision/quality-suite.md).
-- **Build and develop:** [building](docs/building.md), [adding a model](docs/architecture/adding-a-model.md), [community runs](docs/community.md),
-  [changelog](docs/changelog/index.md), [contributing](CONTRIBUTING.md).
-
-## Credits
-
-- **Code:** [Strata](https://github.com/Niko1221/Strata), the project Basalt forks (MIT); [Infernix](https://github.com/Wallawalla47/Infernix)
-  (Ian Ranson and contributors, Apache-2.0), whose kernels are adapted; [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)
-  (MIT); and [NInfer](https://github.com/Neroued/ninfer) (Neroued and contributors, Apache-2.0), whose FP8, int8 and expert
-  kernels are adapted. Licences: [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
-- **Models:** [Qwen](https://huggingface.co/Qwen), [DeepSeek](https://huggingface.co/deepseek-ai), [Tencent](https://huggingface.co/tencent) (Hy4-flash), Thinking Machines Lab (Inkling 2 Mini), [Baidu](https://huggingface.co/baidu) (ERNIE-5.5-Flash) and [Google](https://huggingface.co/google) (Gemma 4), under the licences on their cards;
-  [Unsloth](https://huggingface.co/unsloth)'s GGUFs; [NVIDIA](https://huggingface.co/nvidia)'s NVFP4 checkpoints;
-  [QUASAR-QAT](https://huggingface.co/QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4)'s NVFP4 27B (Apache-2.0); [z-lab](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)'s DFlash 2 drafter.
-
-Thank you to everyone who has [contributed](https://github.com/jesdga95/basalt/graphs/contributors) or
-[sponsored](https://github.com/sponsors/jesdga95) the project.
-
-## License
-
-MIT, see [LICENSE](LICENSE).
+MIT License ([LICENSE](LICENSE), [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)). Built on top of Jesús Gulfo's [Basalt](https://github.com/jesdga95/basalt) inference engine; additional engine Reference docs remain in [`docs/`](docs/).
