@@ -262,9 +262,20 @@ int open_write_utf8(const std::string& path) {
 }
 
 int open_write_unbuffered(const std::string& path) {
-    // As for reads: a caller that gets -1 writes through the file cache.
-    (void) path;
-    return -1;
+    // A snapshot may be larger than all available RAM. Keep the dirty data out
+    // of the system cache. The caller still flushes before publishing the file.
+    HANDLE h = CreateFileW(to_wide_path(path).c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                           CREATE_ALWAYS, FILE_FLAG_NO_BUFFERING, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    FILE_STORAGE_INFO info{};
+    if (!GetFileInformationByHandleEx(h, FileStorageInfo, &info, sizeof info) ||
+        !info.LogicalBytesPerSector || 4096 % info.LogicalBytesPerSector != 0) {
+        CloseHandle(h);
+        return -1;  // the caller can reopen this temporary file for buffered writes
+    }
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_WRONLY | _O_BINARY);
+    if (fd < 0) CloseHandle(h);
+    return fd;
 }
 
 bool pwrite_all(int fd, const void* src, uint64_t n, uint64_t off) {

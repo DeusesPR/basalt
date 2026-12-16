@@ -429,18 +429,30 @@ bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<u
     std::vector<uint64_t>& hashes = known ? *known : own;
     if (!known) hashes.assign(h.hash_count, 0);
     bool ok = stage.p != nullptr && hashes.size() == h.hash_count, copied = true;
+    // Adjacent sections are independently padded to kAlign. Combine their writes into the
+    // existing stage without changing the file layout or the boundaries used by the hashes.
+    uint64_t pending = 0, offset = payload_at;
+    const auto flush = [&] {
+        if (pending && !basalt::platform::pwrite_all(fd, stage.data(), pending, offset)) return false;
+        offset += pending;
+        pending = 0;
+        return true;
+    };
     for (const auto& s : srcs) {
         for (uint64_t from = 0; ok && from < s.s.bytes; from += kStage) {
             const uint64_t n = std::min(kStage, s.s.bytes - from), len = align_up(n, kAlign);
-            if (!s.copy(from, stage.data(), n)) { ok = copied = false; break; }
-            if (len > n) std::memset(stage.data() + n, 0, len - n);
+            if (pending + len > kStage && !flush()) { ok = false; break; }
+            uint8_t* dest = stage.data() + pending;
+            if (!s.copy(from, dest, n)) { ok = copied = false; break; }
+            if (len > n) std::memset(dest + n, 0, len - n);
             if (!known)
                 for (uint64_t b = 0; b < n; b += kBlock)
                     hashes[s.s.first_hash + (from + b) / kBlock] =
-                        conversation_store_hash(stage.data() + b, std::min(kBlock, n - b), s.s.kind * 131 + s.s.index);
-            ok = basalt::platform::pwrite_all(fd, stage.data(), len, s.s.offset + from);
+                        conversation_store_hash(dest + b, std::min(kBlock, n - b), s.s.kind * 131 + s.s.index);
+            pending += len;
         }
     }
+    ok = ok && flush() && offset == file_bytes;
     const std::vector<Section> table = table_of(srcs);
     h.table_hash = conversation_store_hash(table.data(), h.table_bytes, 11);
     h.hashes_hash = conversation_store_hash(hashes.data(), h.hash_count * 8, 13);

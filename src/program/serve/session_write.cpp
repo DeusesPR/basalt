@@ -248,7 +248,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     const uint64_t guard = std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve());
     // RAM does not admit the whole image: what the disk tier takes is written from the session instead, before the
     // RAM tier makes room for an image that will not come
-    if (disk_wants && session().streams_cells() && !capture_admit(estimate, floor)) {
+    const auto stream_to_disk = [&]() {
         const auto t0 = Clock::now();
         std::string se;
         bool failed = false;
@@ -263,9 +263,11 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
                           conversations->size(), conversations->bytes(), conversations->evictions());
         report_conversations();
         return true;
-    }
+    };
+    if (disk_wants && session().streams_cells() && !capture_admit(estimate, floor)) return stream_to_disk();
     const bool ram_room = !to_disk && conversations->make_room(estimate, held, warm_credit);
     if (!to_disk && !ram_room && disk_wants) to_disk = true;
+    if (to_disk && session().streams_cells() && estimate > disk_queue_cap()) return stream_to_disk();
     size_t disk_estimate = estimate + (o.conversation_cache_prefault_mib > 0
         ? conversations->segment_pool().bytes() - warm_credit : 0);
     if (to_disk && disk_estimate > estimate &&

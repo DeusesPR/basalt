@@ -342,7 +342,8 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     const int64_t cushion = basalt::platform::gpu_memory_pages() ? (64LL << 20) : 0;   // absorb paged-driver jitter without thrashing
-    const int64_t room = read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom() + cushion);
+    const int64_t reserve = std::max<int64_t>(o.vram_reserve_mib, file_vram_hold_mib);
+    const int64_t room = read_kv_vram_room(sd.idx, (reserve << 20) + pool_headroom() + cushion);
     if (room <= 0) return true;
     if (!pipe_land(e)) return false;
     std::string gerr;

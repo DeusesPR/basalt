@@ -1,4 +1,5 @@
 // src/models/qwen4exp/serve/memory.cpp - memory operations for the persistent engine.
+#include "basalt/core/diag.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
@@ -114,7 +115,12 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
         e = for_sleep ? "SLEEP and WAKE: not with a layer split (--gpu-mode split)" : "VRAM: not with a layer split (--gpu-mode split)";
         return false;
     }
-    if ((!o.vram_elastic && !for_sleep) || !xcache.segmented()) {
+    // A desktop can temporarily return slots between requests. The same immutable file and
+    // eviction list already back the elastic KV path. Avoid copying the prompt's entire loan
+    // region into extra RAM just to give a few GiB to another application.
+    const bool file_backed = !for_sleep && !o.reproducible && !peer.valid() && xpeers.empty() &&
+        srcp == &src && src.mapped() && basalt::core::exp_flag("file_backed_vram") == 1;
+    if ((!o.vram_elastic && !for_sleep && !file_backed) || !xcache.segmented()) {
         e = for_sleep ? "SLEEP needs a segmented expert cache (an elastic KV cache or --vram-elastic)"
                       : "VRAM needs an engine started with --vram-elastic (one NVIDIA GPU, --serve)";
         return false;
@@ -132,12 +138,18 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
     }
     const auto t0 = Clock::now();
     size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
-    const int64_t want_free = (int64_t) reserve << 20, mapped = xcache.mapped_bytes();
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+        e = "VRAM: cannot read the current free memory";
+        return false;
+    }
+    const int64_t extra = file_backed ? pool_headroom() : 0;
+    if (reserve > ((INT64_MAX - extra) >> 20)) { e = "VRAM: reserve is too large"; return false; }
+    const int64_t want_free = ((int64_t) reserve << 20) + extra, mapped = xcache.mapped_bytes();
     const int64_t before = xcache.slots();
     // what stays at least: the prompt path's smallest loan (256 tokens) and the 128 slots it must leave
-    const int64_t floor_slots = std::min<int64_t>(xcache.full_slots(),
-        128 + (pf_parts.empty() || pf_parts[0].first < 0 ? 0 : part_slots(pf_parts[0], 256)));
+    const int64_t floor_slots = std::min<int64_t>(xcache.full_slots(), std::max<int64_t>(
+        file_backed ? cache_floor_slots() : 0,
+        128 + (pf_parts.empty() || pf_parts[0].first < 0 ? 0 : part_slots(pf_parts[0], 256))));
     std::string note;
     if ((int64_t) free_b < want_free) {
         const int64_t floor_b = xcache.bytes_of(floor_slots);
@@ -146,7 +158,10 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
             keep = floor_b;
             note = " (the cache keeps its smallest size: the prompt path's buffers)";
         }
-        if (!home_given_up(xcache.slots_after_shrink(keep), e)) { e = "VRAM: " + e + " (nothing changed)"; return false; }
+        if (!file_backed && !home_given_up(xcache.slots_after_shrink(keep), e)) {
+            e = "VRAM: " + e + " (nothing changed)";
+            return false;
+        }
         // the homes are committed by now: whatever the shrink left or took is followed from the cache itself
         const bool shrunk = xcache.shrink(keep, e);
         const int64_t live = xcache.slots();
@@ -172,6 +187,7 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
         std::vector<std::pair<int32_t, int32_t>> keep_out;
         struct Fill { int32_t slot; const uint8_t* b; int64_t bytes; };
         std::vector<Fill> fills;
+        std::vector<std::pair<int32_t, int32_t>> reload;
         for (const auto& [i, slot] : vram_evicted) {
             if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
             const int64_t layer = i / g.n_expert;
@@ -187,6 +203,11 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
                 }
             }
             if (pick < 0) continue;
+            if (file_backed) {
+                reload.emplace_back((int32_t) pick, slot);
+                host_res[(size_t) pick] = slot;
+                continue;
+            }
             const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
             if (b == nullptr) {
                 e = "VRAM: refilling the cache failed: an expert has no RAM copy";
@@ -194,6 +215,16 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
             }
             fills.push_back({slot, b, (int64_t) lay.blob_size(layer, pick % g.n_expert)});
             host_res[(size_t) pick] = slot;
+        }
+        if (file_backed) {
+            const bool filled = refill_slots_bulk(xcache, 0, reload, ferr);
+            std::string sync_error;
+            if (!xcache.sync_queued(sync_error) || !filled) {
+                for (const auto& entry : reload) host_res[(size_t) entry.first] = basalt::core::kNotResident;
+                relend();
+                e = "VRAM: restoring experts from the model failed: " + (filled ? sync_error : ferr);
+                return false;
+            }
         }
         // after a SLEEP the RAM copy is registered again in address order (WAKE): the copies follow it
         const bool repinning = src.complement_unpinned();
@@ -211,7 +242,7 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
             }
         }
         vram_evicted.swap(keep_out);
-        if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; return false; }
+        if (!file_backed && !xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; return false; }
         res_upload();
         relend();
         // the slots hold the experts again: every expert in a slot below the loan has its RAM home freed (the
@@ -230,6 +261,7 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
                               (double) src.homes_bytes() / 1048576.0, (long long) std::min<int64_t>(loan_from, live));
         }
     }
+    if (file_backed) file_vram_hold_mib = bare ? 0 : reserve;
     relend();
     basalt::core::gpu_mem_info(&free_b, &total_b);
     // a SLEEP asks for all the cache can give: the reserve it passes for that is no figure to print

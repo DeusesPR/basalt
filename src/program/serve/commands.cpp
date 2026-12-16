@@ -1,5 +1,6 @@
 // src/program/serve/commands.cpp - scheduling and protocol command dispatch.
 #include "state.hpp"
+#include "basalt/core/diag.hpp"
 #include "sleep_order.hpp"
 #include "trace_reply.hpp"
 #include "../cli/tokens.hpp"
@@ -203,12 +204,23 @@ Flow Runtime::dispatch() {
         // lose goes to disk, then the idle conversations whose time is up leave VRAM, one at a time while no line
         // waits
         bool got = try_next_line(line), parking = true;
+#if defined(_WIN32)
+        bool trim_view = basalt::core::exp_flag("trim_idle_view") == 1;
+#endif
         if (!got && !asleep) prefault_during_idle();
         std::string pe;
         while (!asleep && !got && (disk.enabled() || parking)) {
             const int r = next_idle_line(1000);
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             got = r == 1;
+#if defined(_WIN32)
+            // The expert mapping contains only immutable model data. After a quiet second,
+            // return clean pages to Windows once, keeping the pinned tier and sessions intact.
+            if (!got && trim_view) {
+                trim_view = false;
+                basalt::platform::ram_guard_reclaim_now();
+            }
+#endif
             while (!got && !(got = try_next_line(line)) && disk.enabled()) {
                 const BusyScope busy_scope("spill to disk");
                 if (spill_to_disk(false, 1) == 0) break;

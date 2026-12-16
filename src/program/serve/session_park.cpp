@@ -19,10 +19,11 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
     const auto spill = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec) {
         if (at_exit) disk.flush();   // one image in RAM at a time
         const int64_t positions = (int64_t) ids.size();
-        const uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions);
-        // RAM does not admit the image: written from the session, with no image of it in RAM; the writer's queue
-        // holds none of it, so its cap does not apply (write_streamed asks the disk tier whether it takes it)
-        if (session().streams_cells() && !capture_admit(snapshot, floor)) {
+        uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions)
+                          + ids.size() * sizeof(int32_t) + imgs.size() * sizeof(ImgKey);
+        for (const ConvCheckpoint& c : cks) snapshot += c.bytes();
+        // The write queue limits in-flight copies. Larger conversations can still be streamed directly.
+        if (session().streams_cells() && (snapshot > disk_queue_cap() || !capture_admit(snapshot, floor))) {
             const auto t0 = Clock::now();
             std::string se;
             if (!write_streamed(ids, imgs, cks, cvec, std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve()), "disk write", se)) return;

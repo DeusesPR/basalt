@@ -522,7 +522,7 @@ void guard_judge(uint64_t avail) {
     g_judged = level;
 }
 #if defined(_WIN32)
-constexpr uint64_t kReclaimLead = 1ull << 30;       // how far above the floor the guard gives the view back
+constexpr uint64_t kReclaimLead = 1ull << 30;       // minimum lead above the floor
 constexpr uint64_t kReclaimChunk = 256ull << 20;    // bytes given back per lock hold
 std::mutex g_reclaim_mu;                            // held per chunk, so a withdrawn view is not touched afterwards
 const void* g_reclaim_base = nullptr;
@@ -582,7 +582,10 @@ void start_ram_guard(uint64_t floor_bytes) {
             // A later give-back waits for the view to be read in again, so a long prompt read keeps it in check.
             const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - last_reclaim).count();
-            if (reclaim_due(avail, floor, kReclaimLead, avail_after, (uint64_t) since)) {
+            // A desktop sharing RAM with other workloads needs lead time to release a large mapped view.
+            const uint64_t lead = std::clamp<uint64_t>(floor, kReclaimLead, 2560ull << 20);
+            if (avail >= floor + lead + kReclaimChunk) avail_after = 0;   // re-arm after a recovery
+            if (reclaim_due(avail, floor, lead, avail_after, (uint64_t) since)) {
                 bool have;
                 {
                     std::lock_guard<std::mutex> lock(g_reclaim_mu);

@@ -332,6 +332,12 @@ void Runtime::shed_if_low() {
 bool Runtime::admit_streamed(uint64_t need, uint64_t floor, basalt::core::Admission* verdict) {
     if (capture_admit(need, floor, verdict)) return true;
     if (!disk.enabled() || !conversations) return false;
+#if defined(_WIN32)
+    // Retry after returning only clean, file-backed expert pages. This can
+    // make space for the small streaming buffer without discarding a chat.
+    basalt::platform::ram_guard_reclaim_now();
+    if (capture_admit(need, floor, verdict)) return true;
+#endif
     const auto t0 = Clock::now();
     const auto beat = [] { basalt::core::progress_beat(); };
     // what holds RAM beside the parked conversations: the K/V kept for the next park, the images on their way to disk
@@ -661,6 +667,12 @@ int Runtime::shutdown() {
     // the conversations this process holds go to the disk tier before it ends
     if (disk.enabled()) {
         const auto t0 = Clock::now();
+#if defined(_WIN32)
+        // With no more inference to do, give the file-backed weights back
+        // before asking the RAM guard to admit the last conversation.
+        if (basalt::platform::available_memory() < guard_floor + (2ull << 30))
+            basalt::platform::ram_guard_reclaim_now();
+#endif
         const size_t written = spill_to_disk(true, SIZE_MAX);
         const auto st = disk.stats();
         basalt::log::info("basalt serve", "conversation cache: %zu conversations written to disk at exit in %.0f ms; "

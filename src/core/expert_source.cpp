@@ -324,6 +324,8 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
     layer_blob_bytes_ = std::move(layer_blob_bytes);
     expert_bytes_ = std::move(expert_bytes);
     expert_off_ = std::move(expert_off);
+    // On Windows both a partial complement and the plain mapped source can fault in a large read-only view.
+    basalt::platform::ram_guard_reclaim_view(base_, mapped_bytes_);
     return true;
 }
 
@@ -395,7 +397,7 @@ void FileExpertSource::close() {
     ram_reads_.store(0);
     file_read_bytes_.store(0);
     file_us_.store(0);
-    basalt::platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
+    if (base_) basalt::platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
     view_.reset();
     platform::close_fd(fd_);
     fd_ = -1;
