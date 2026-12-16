@@ -422,9 +422,21 @@ bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<u
             }
         }
     } file{basalt::platform::open_write_unbuffered(tmp), tmp};
+    bool first_direct_write = file.fd >= 0;
     if (file.fd < 0) file.fd = basalt::platform::open_write_utf8(tmp);
-    const int fd = file.fd;
-    if (fd < 0) { error = "cannot create " + tmp; return false; }
+    if (file.fd < 0) { error = "cannot create " + tmp; return false; }
+    const auto write = [&](const void* data, uint64_t n, uint64_t at_byte) {
+        const bool can_retry = first_direct_write;
+        first_direct_write = false;
+        if (basalt::platform::pwrite_all(file.fd, data, n, at_byte)) return true;
+        // Some volumes accept the direct handle but reject the first aligned write.
+        // Only this first chunk can be retried without replaying a streaming source.
+        if (!can_retry) return false;
+        basalt::platform::close_fd(file.fd);
+        file.fd = basalt::platform::open_write_utf8(tmp);
+        if (file.fd < 0) { basalt::platform::remove_file(tmp); return false; }
+        return basalt::platform::pwrite_all(file.fd, data, n, at_byte);
+    };
     std::vector<uint64_t> own;
     std::vector<uint64_t>& hashes = known ? *known : own;
     if (!known) hashes.assign(h.hash_count, 0);
@@ -433,7 +445,7 @@ bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<u
     // existing stage without changing the file layout or the boundaries used by the hashes.
     uint64_t pending = 0, offset = payload_at;
     const auto flush = [&] {
-        if (pending && !basalt::platform::pwrite_all(fd, stage.data(), pending, offset)) return false;
+        if (pending && !write(stage.data(), pending, offset)) return false;
         offset += pending;
         pending = 0;
         return true;
@@ -466,10 +478,10 @@ bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<u
             std::memcpy(meta.data(), &h, sizeof h);
             std::memcpy(meta.data() + h.table_offset, table.data(), h.table_bytes);
             std::memcpy(meta.data() + h.hash_offset, hashes.data(), h.hash_count * 8);
-            ok = basalt::platform::pwrite_all(fd, meta.data(), payload_at, 0);
+            ok = write(meta.data(), payload_at, 0);
         }
     }
-    file.whole = ok && basalt::platform::sync_fd(fd);
+    file.whole = ok && basalt::platform::sync_fd(file.fd);
     if (!file.whole) error = copied ? "cannot write " + tmp : "cannot read the state to write";
     return file.whole;
 }

@@ -214,8 +214,8 @@ Flow Runtime::dispatch() {
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             got = r == 1;
 #if defined(_WIN32)
-            // The expert mapping contains only immutable model data. After a quiet second,
-            // return clean pages to Windows once, keeping the pinned tier and sessions intact.
+            // After the first quiet second of this idle spell, give back only the clean mapped pages.
+            // A later command can fault them in again. Pinned experts and sessions are independent.
             if (!got && trim_view) {
                 trim_view = false;
                 basalt::platform::ram_guard_reclaim_now();

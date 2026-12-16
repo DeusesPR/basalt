@@ -23,7 +23,7 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
                           + ids.size() * sizeof(int32_t) + imgs.size() * sizeof(ImgKey);
         for (const ConvCheckpoint& c : cks) snapshot += c.bytes();
         // The write queue limits in-flight copies. Larger conversations can still be streamed directly.
-        if (session().streams_cells() && (snapshot > disk_queue_cap() || !capture_admit(snapshot, floor))) {
+        if (session().streams_cells() && ((disk_queue_cap() && snapshot > disk_queue_cap()) || !capture_admit(snapshot, floor))) {
             const auto t0 = Clock::now();
             std::string se;
             if (!write_streamed(ids, imgs, cks, cvec, std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve()), "disk write", se)) return;
