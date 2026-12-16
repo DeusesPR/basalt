@@ -1,5 +1,7 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
+> **Windows 16 GB RTX 5080 / 5070 Ti Edition (`msi-5080` fork):** Run **Qwen4-35B-A3B** (including uncensored STQ packs) **100% on a single 16 GB Blackwell GPU** up to **262,144 tokens of context** at **340–660 tok/s**, while cutting Basalt's Windows host RAM footprint from **12–13 GiB down to 2.7 GiB (`0 MiB` locked)**, restoring **40k+ token coding sessions from SSD in 0.36 s** across on-demand GPU unloads, and supporting **Deep Think + NVDEC Video**. Full benchmarks, architecture changes, and setup guide: **[WINDOWS-16GB-RTX50.md](WINDOWS-16GB-RTX50.md)** · On-demand GPU-sharing gate & wrapper: **[tools/windows_16gb_gate/](tools/windows_16gb_gate/)**.
+
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4** and **GLM-5.3-Flash**. It runs
 on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
 (Arm64, sm_121), with what does not fit in VRAM
