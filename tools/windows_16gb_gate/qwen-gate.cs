@@ -22,9 +22,11 @@ class QwenGateConfig
     public string BasaltDir = "";
     public string FastArgs = "";
     public string BalancedArgs = "";
+    public string CompactArgs = "";
     public string SharedArgs = "";
-    public int BalancedRamMiB = 15360;
-    public int FastRamMiB = 17408;
+    public int CompactRamMiB = 14336;
+    public int BalancedRamMiB = 16896;
+    public int FastRamMiB = 19456;
     public int FastVramMiB = 14900;
     public int ReadyFreeVramMiB = 1536;
     public int YieldFreeVramMiB = 1024;
@@ -75,6 +77,8 @@ class QwenGateConfig
                 case "fast_args": c.FastArgs = v; break;
                 case "balanced_args": c.BalancedArgs = v; break;
                 case "balanced_ram_mib": if (int.TryParse(v, out iv)) c.BalancedRamMiB = iv; break;
+                case "compact_args": c.CompactArgs = v; break;
+                case "compact_ram_mib": if (int.TryParse(v, out iv)) c.CompactRamMiB = iv; break;
                 case "shared_args": c.SharedArgs = v; break;
                 case "fast_ram_mib": if (int.TryParse(v, out iv)) c.FastRamMiB = iv; break;
                 case "fast_vram_mib": if (int.TryParse(v, out iv)) c.FastVramMiB = iv; break;
@@ -1194,6 +1198,11 @@ partial class QwenGate
         }
 
         QwenGate gate = new QwenGate(cfg);
+        if (cfg.Direct && Environment.UserInteractive)
+        {
+            try { Microsoft.Win32.SystemEvents.SessionEnding += gate.OnSessionEnding; }
+            catch (Exception e) { LogMsg("Windows session events unavailable: " + e.Message); }
+        }
         Thread watcher = new Thread(gate.WatchLoop);
         watcher.IsBackground = true;
         watcher.Start();

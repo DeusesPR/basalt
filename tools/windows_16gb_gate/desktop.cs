@@ -226,6 +226,21 @@ partial class QwenGate
         lock (mu) { SetReason("Qwen4 unloaded: " + why); }
     }
 
+    // Give the normal save path a short window at sign-out. Never cancel sign-out, interrupt
+    // an active reply, or hold the Windows session event thread for a long cache write.
+    void OnSessionEnding(object sender, Microsoft.Win32.SessionEndingEventArgs e)
+    {
+        lock (mu) { if (state == "off" || inflight > 0) return; }
+        Thread save = new Thread(delegate()
+        {
+            try { DesktopStop("Windows session ending"); }
+            catch (Exception ex) { LogMsg("sign-out save incomplete: " + ex.Message); }
+        });
+        save.IsBackground = true;
+        save.Start();
+        save.Join(3000);
+    }
+
     bool DesktopStop(string why)
     {
         lock (mu) { if (inflight > 0) return false; }
@@ -256,6 +271,8 @@ partial class QwenGate
         if (ram >= c.FastRamMiB && gpu.FreeMiB >= c.FastVramMiB) return "fast";
         if (ram >= c.BalancedRamMiB && gpu.FreeMiB >= c.NeedFreeVramMiB &&
             !String.IsNullOrEmpty(c.BalancedArgs)) return "balanced";
+        if (ram >= c.CompactRamMiB && gpu.FreeMiB >= c.NeedFreeVramMiB &&
+            !String.IsNullOrEmpty(c.CompactArgs)) return "compact";
         return "shared";
     }
 
@@ -274,7 +291,10 @@ partial class QwenGate
         lock (mu) { desktopMode = mode; }
         DesktopState("loading", "loading Qwen4 (" + mode + "), free RAM " + ram + " MiB, VRAM " + gpu.FreeMiB + " MiB");
         Stopwatch timer = Stopwatch.StartNew();
-        StartRouter(mode == "fast" ? cfg.FastArgs : mode == "balanced" ? cfg.BalancedArgs : cfg.SharedArgs);
+        string args = mode == "fast" ? cfg.FastArgs
+            : mode == "balanced" ? cfg.BalancedArgs
+            : mode == "compact" ? cfg.CompactArgs : cfg.SharedArgs;
+        StartRouter(args);
         string health;
         while (!HttpHealthOk(cfg.EnginePort, out health))
         {
