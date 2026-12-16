@@ -67,10 +67,10 @@ Create an NVMe conversation cache directory (e.g. `cache\qwen-conv`).
 ### 16 GB VRAM + 32 GB+ System RAM (Primary Target — RTX 5080 / RTX 5070 Ti)
 ```text
 --max-running 1 --max-context 262144 --kv nvfp4 --ple-io direct --drafter mtp
---ram-reserve-mib 2048 --reasoning-effort low --vision dynamic
+--ram-reserve-mib 2048 --reasoning-effort low --temperature 0.2 --top-p 0.85 --vision dynamic
 --vram-reserve-mib 1000 --resident-budget-gib 1 --checkpoint-pool-mib 384
 --conversation-cache-mib 0 --conversation-cache-disk-mib 16384
---conversation-cache-dir <ABS_PATH_TO_CONV_CACHE> --conversation-cache-disk-queue-mib 1024
+--conversation-cache-dir <ABS_PATH_TO_CONV_CACHE> --conversation-cache-disk-queue-mib 3072
 ```
 *(If using the `2.75 bpw` pack instead of `2.25 bpw`, set `--max-context 131072` so 100% of experts stay in VRAM through full context.)*
 

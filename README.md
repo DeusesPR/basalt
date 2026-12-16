@@ -65,10 +65,10 @@ mkdir cache\qwen-conv
   --model C:\path\to\Qwen4-35B-A3B.basalt ^
   --host 127.0.0.1 --port 18080 --alias qwen4 ^
   --max-running 1 --max-context 262144 --kv nvfp4 --ple-io direct --drafter mtp ^
-  --ram-reserve-mib 2048 --reasoning-effort low --vision dynamic ^
+  --ram-reserve-mib 2048 --reasoning-effort low --temperature 0.2 --top-p 0.85 --vision dynamic ^
   --vram-reserve-mib 1000 --resident-budget-gib 1 --checkpoint-pool-mib 384 ^
   --conversation-cache-mib 0 --conversation-cache-disk-mib 16384 ^
-  --conversation-cache-dir cache\qwen-conv --conversation-cache-disk-queue-mib 1024
+  --conversation-cache-dir cache\qwen-conv --conversation-cache-disk-queue-mib 3072
 ```
 Your OpenAI- & Anthropic-compatible API is now live at `http://127.0.0.1:18080/v1` (web UI at `http://127.0.0.1:18080/`).
 
