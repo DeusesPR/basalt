@@ -848,6 +848,19 @@ def make_handler(target: Service | Router):
                 if self.svc is None:
                     self._unknown_model(path, requested)
                     return
+                if isinstance(requested, str) and isinstance(req, dict):
+                    low_req = requested.strip().lower()
+                    alias_effort = (
+                        "max" if low_req.endswith(("-max", "-xhigh")) else
+                        "high" if low_req.endswith(("-think", "-high", "-deep")) else
+                        "none" if low_req.endswith(("-instant", "-nothink", "-off")) else
+                        "low" if low_req.endswith(("-fast", "-low")) else None
+                    )
+                    if (alias_effort is not None and "reasoning_effort" not in req and "reasoning" not in req
+                            and not (isinstance(req.get("chat_template_kwargs"), dict)
+                                     and ("reasoning_effort" in req["chat_template_kwargs"]
+                                          or "enable_thinking" in req["chat_template_kwargs"]))):
+                        req["reasoning_effort"] = alias_effort
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     self.svc.monitor.begin(path, req)
                 self.svc.request_ctx.path = path
