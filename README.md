@@ -47,29 +47,32 @@ python -m venv .venv
 
 ### 3. Download a 16 GB-Ready Qwen4-35B-A3B Model Pack
 
-Pick **one** `.basalt` pack depending on whether you want uncensored weights + max 262k full-GPU context, or slightly higher bit-precision up to ~131k context:
+Pick **one** `.basalt` pack depending on whether you want **maximum coding & agent tool-call intelligence** (full 4.5-bit Blackwell `NVFP4`, recommended for 16 GB VRAM + 32 GB RAM) or **minimum RAM footprint** (100% VRAM-only STQ packs):
 
-- **Uncensored / Abliterated (2.25 bpw, `8.58 GiB` experts — 100% GPU resident up to ~250k context on 16 GB):**
-  Download from [`svpak/Qwen4-35B-A3B-Abliterated-STQ-2.25bpw-8GB-Basalt`](https://huggingface.co/svpak/Qwen4-35B-A3B-Abliterated-STQ-2.25bpw-8GB-Basalt) on Hugging Face.
-- **Standard Calibrated STQ (2.75 bpw, `10.46 GiB` experts — 100% GPU resident up to ~131k context on 16 GB):**
+- **Recommended — Uncensored Coding & Agent Flagship (`Qwen4 Unbound 1.4`, 4.5-bit `NVFP4`, `32.02 GiB`):**
+  Download `Qwen4-35B-A3B-Unbound-NVFP4.basalt` (`--revision v1.4`) from [`nokeepai/Qwen4-35B-A3B-Unbound-Basalt`](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-Basalt). Uncensored (`0.2%` refusals) and preference-trained for exact tool calls (`94%` BFCL), coding, and concise thinking. Holds ~5,880 hottest experts (`9.7 GiB`) in VRAM + ~4,360 colder experts (`7.2 GiB`) in DDR5 RAM with live GPU adaptive swaps (**215–380 tok/s**, `96–98%` GPU cache hit rate, and falls back automatically to `0 MiB` locked RAM via `--mmap-experts` during heavy builds).
+- **Lightweight 100%-VRAM Uncensored STQ (2.25 bpw, `8.58 GiB` experts — `2.7 GiB` RAM, 100% GPU resident):**
+  Download from [`svpak/Qwen4-35B-A3B-Abliterated-STQ-2.25bpw-8GB-Basalt`](https://huggingface.co/svpak/Qwen4-35B-A3B-Abliterated-STQ-2.25bpw-8GB-Basalt).
+- **Standard Calibrated STQ (2.75 bpw, `10.46 GiB` experts — 100% GPU resident up to ~131k context):**
   Download `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` from [`florian862-art/Qwen4-35B-A3B-STQ-Basalt`](https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt).
 
 ### 4. Run the Server
 
-#### Mode A — Direct Server (simplest)
+#### Mode A — Direct Server (simplest, tuned for `Qwen4-35B-A3B-Unbound-NVFP4.basalt`)
 ```bat
 mkdir cache\qwen-conv
 
 .venv\Scripts\python.exe -m serve.server ^
   --engine-bin bin\basalt.exe ^
-  --model C:\path\to\Qwen4-35B-A3B.basalt ^
+  --model C:\path\to\Qwen4-35B-A3B-Unbound-NVFP4.basalt ^
   --host 127.0.0.1 --port 18080 --alias qwen4 ^
   --max-running 1 --max-context 262144 --kv nvfp4 --ple-io direct --drafter mtp ^
   --ram-reserve-mib 2048 --reasoning-effort low --temperature 0.2 --top-p 0.85 --vision dynamic ^
-  --vram-reserve-mib 1000 --resident-budget-gib 1 --checkpoint-pool-mib 384 ^
+  --vram-reserve-mib 1200 --resident-budget-gib 8 --checkpoint-pool-mib 384 ^
   --conversation-cache-mib 0 --conversation-cache-disk-mib 16384 ^
   --conversation-cache-dir cache\qwen-conv --conversation-cache-disk-queue-mib 3072
 ```
+*(For the smaller 2.25/2.75 bpw 100%-VRAM STQ packs, use `--vram-reserve-mib 1000 --resident-budget-gib 1` — Basalt automatically skips the host RAM copy when all 10,240 experts fit in VRAM.)*
 Your OpenAI- & Anthropic-compatible API is now live at `http://127.0.0.1:18080/v1` (web UI at `http://127.0.0.1:18080/`).
 
 #### Mode B — On-Demand 0-VRAM GPU-Sharing Gate (best for daily desktop / gaming / audio / ComfyUI PCs)

@@ -26,11 +26,39 @@ class BasaltEngineMsi4
     [StructLayout(LayoutKind.Sequential)]
     struct NvmlMemory { public ulong Total; public ulong Free; public ulong Used; }
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct MemoryStatusEx
+    {
+        public uint dwLength;
+        public uint dwMemoryLoad;
+        public ulong ullTotalPhys;
+        public ulong ullAvailPhys;
+        public ulong ullTotalPageFile;
+        public ulong ullAvailPageFile;
+        public ulong ullTotalVirtual;
+        public ulong ullAvailVirtual;
+        public ulong ullAvailExtendedVirtual;
+    }
+
     [DllImport("nvml.dll", EntryPoint = "nvmlInit_v2")] static extern int NvmlInit();
     [DllImport("nvml.dll", EntryPoint = "nvmlDeviceGetHandleByIndex_v2")] static extern int NvmlGetDevice(uint index, out IntPtr device);
     [DllImport("nvml.dll", EntryPoint = "nvmlDeviceGetMemoryInfo")] static extern int NvmlGetMem(IntPtr device, out NvmlMemory mem);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GlobalMemoryStatusEx(ref MemoryStatusEx lpBuffer);
 
     static void Log(string s) { Console.Error.WriteLine("[basalt-engine-msi4] " + s); Console.Error.Flush(); }
+
+    static int FreeRamMiB()
+    {
+        try
+        {
+            MemoryStatusEx ms = new MemoryStatusEx();
+            ms.dwLength = (uint)Marshal.SizeOf(typeof(MemoryStatusEx));
+            if (GlobalMemoryStatusEx(ref ms) && ms.ullTotalPhys > 0)
+                return (int)(ms.ullAvailPhys >> 20);
+        }
+        catch { }
+        return -1;
+    }
 
     static int FreeVramMiB()
     {
@@ -313,6 +341,44 @@ class BasaltEngineMsi4
             {
                 Log("card has " + free + " MiB free (cpu_moe=" + cpuMoeLayers + "): keep-free " + want + " -> " + adj + " MiB");
                 rest[ri + 1] = adj.ToString();
+            }
+        }
+
+        // Dynamic RAM coexistence:
+        // Basalt's FileExpertSource requires ~8.5 GiB of reserve + driver page-tracking overhead above the pinned budget.
+        // - When >= 13.5 GiB RAM is free, pin 4..8 GiB of cold experts in DDR5 RAM (215-376 tok/s, zero SSD reads, >= 4 GiB left free).
+        // - When < 13.5 GiB RAM is free (e.g. WSL / Rust / IDE builds active), switch to buffered --mmap-experts --prefill auto:16384
+        //   (0 MiB locked RAM, ~82-94 tok/s via Windows file cache, avoiding unbuffered 0-GiB complement fallback).
+        int rbi = rest.IndexOf("--resident-budget-gib");
+        if (rbi >= 0 && rbi + 1 < rest.Count)
+        {
+            int wantGib;
+            int freeRam = FreeRamMiB();
+            if (freeRam > 0 && int.TryParse(rest[rbi + 1], out wantGib))
+            {
+                if (freeRam < 13500)
+                {
+                    Log("PC has " + freeRam + " MiB free RAM: switching --resident-budget-gib " + wantGib + " -> --mmap-experts --prefill auto:16384 (0 locked RAM)");
+                    rest.RemoveAt(rbi + 1);
+                    rest.RemoveAt(rbi);
+                    if (!rest.Contains("--mmap-experts")) rest.Add("--mmap-experts");
+                    if (!rest.Contains("--prefill")) { rest.Add("--prefill"); rest.Add("auto:16384"); }
+                    int rri = rest.IndexOf("--ram-reserve-mib");
+                    if (rri >= 0 && rri + 1 < rest.Count)
+                    {
+                        int curRes;
+                        if (int.TryParse(rest[rri + 1], out curRes) && curRes > 1536) rest[rri + 1] = "1536";
+                    }
+                }
+                else
+                {
+                    int fitGib = Math.Max(4, (freeRam - 8800) / 1024);
+                    if (fitGib < wantGib)
+                    {
+                        Log("PC has " + freeRam + " MiB free RAM: scaling --resident-budget-gib " + wantGib + " -> " + fitGib + " GiB");
+                        rest[rbi + 1] = fitGib.ToString();
+                    }
+                }
             }
         }
 

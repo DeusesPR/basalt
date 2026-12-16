@@ -32,8 +32,9 @@ Ask the user concisely (if they haven't already specified):
 1. **Model File:**
    - Do they already have a `.basalt` file on disk?
    - If not, which pack should you download?
-     - **Uncensored / Abliterated (recommended for 16 GB cards wanting full 262k context + zero refusals):** `svpak/Qwen4-35B-A3B-Abliterated-STQ-2.25bpw-8GB-Basalt` (`23.75 GiB` on disk, `8.58 GiB` experts -> 100% GPU resident up to ~250k context on 16 GB VRAM).
-     - **Standard Higher-Precision (recommended for 16 GB cards up to 131k context):** `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` from `florian862-art/Qwen4-35B-A3B-STQ-Basalt` (`25.62 GiB` on disk, `10.46 GiB` experts -> 100% GPU resident up to ~131k context on 16 GB VRAM).
+     - **Recommended — Uncensored Coding & Agent Flagship (`Qwen4 Unbound 1.4`, 4.5-bit `NVFP4`, `32.02 GiB`):** `Qwen4-35B-A3B-Unbound-NVFP4.basalt` (`--revision v1.4`) from `nokeepai/Qwen4-35B-A3B-Unbound-Basalt`. Uncensored (`0.2%` refusals) and preference-trained for exact tool calls (`94%` BFCL) and coding. Holds ~5,880 hottest experts in 16 GB VRAM + ~4,360 colder experts in DDR5 RAM (`--vram-reserve-mib 1200 --resident-budget-gib 8`) with live GPU adaptive swaps (`215–380 tok/s`).
+     - **Lightweight 100%-VRAM Uncensored STQ (2.25 bpw, `23.75 GiB`):** `svpak/Qwen4-35B-A3B-Abliterated-STQ-2.25bpw-8GB-Basalt` (`8.58 GiB` experts -> 100% GPU resident, `2.7 GiB` RAM working set).
+     - **Standard Calibrated STQ (2.75 bpw, `25.62 GiB`):** `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` from `florian862-art/Qwen4-35B-A3B-STQ-Basalt` (`10.46 GiB` experts -> 100% GPU resident up to ~131k context).
      - *(For 12 GB GPUs: use a `2.25 bpw` or `2.50 bpw` pack; Basalt automatically places the experts that fit in VRAM and streams the remainder.)*
 2. **Serving Mode:**
    - **Mode A — Direct Server:** Always up while running, simplest single command (`http://127.0.0.1:18080/v1`).
@@ -64,15 +65,15 @@ Copy `cudart64_13.dll`, `cublas64_13.dll`, and `cublasLt64_13.dll` into `bin\` i
 
 Create an NVMe conversation cache directory (e.g. `cache\qwen-conv`).
 
-### 16 GB VRAM + 32 GB+ System RAM (Primary Target — RTX 5080 / RTX 5070 Ti)
+### 16 GB VRAM + 32 GB+ System RAM (Primary Target — RTX 5080 / RTX 5070 Ti with `Qwen4 Unbound 1.4 NVFP4`)
 ```text
 --max-running 1 --max-context 262144 --kv nvfp4 --ple-io direct --drafter mtp
 --ram-reserve-mib 2048 --reasoning-effort low --temperature 0.2 --top-p 0.85 --vision dynamic
---vram-reserve-mib 1000 --resident-budget-gib 1 --checkpoint-pool-mib 384
+--vram-reserve-mib 1200 --resident-budget-gib 8 --checkpoint-pool-mib 384
 --conversation-cache-mib 0 --conversation-cache-disk-mib 16384
 --conversation-cache-dir <ABS_PATH_TO_CONV_CACHE> --conversation-cache-disk-queue-mib 3072
 ```
-*(If using the `2.75 bpw` pack instead of `2.25 bpw`, set `--max-context 131072` so 100% of experts stay in VRAM through full context.)*
+*(For 100%-VRAM STQ packs like `2.25 bpw` or `2.75 bpw`, set `--vram-reserve-mib 1000 --resident-budget-gib 1`; Basalt skips the host RAM complement automatically when all 10,240 experts fit in VRAM.)*
 
 ### Hardware Adjustments
 - **16 GB System RAM (tight host RAM):** Keep the same flags above, lower `--conversation-cache-disk-queue-mib 512`, and ensure Windows pagefile is system-managed.
