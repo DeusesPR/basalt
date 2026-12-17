@@ -11,7 +11,7 @@ The [desktop setup](tools/windows_16gb_gate/README.md) adapts to other applicati
 Copy and paste this prompt into **T3 Code, Claude Code, Codex, OpenCode, Cursor, or Gemini**:
 
 ```text
-Clone https://github.com/DeusesPR/basalt (branch msi-5080), read AI-SETUP.md, and inspect my GPU, RAM, and installed Windows build tools.
+Clone https://github.com/DeusesPR/basalt (branch msi-5080-desktop-08), read AI-SETUP.md, and inspect my GPU, RAM, and installed Windows build tools.
 Before installing anything, show me what is already present vs. missing and ask me:
 1) Which Qwen4-35B-A3B .basalt model file I want (or use one I already have), and
 2) Whether I want the simple direct server or the On-Demand 0-VRAM GPU-Sharing Gate.
@@ -79,7 +79,26 @@ Follow [the gate instructions](tools/windows_16gb_gate/README.md). Compile `qwen
 
 ### 5. Connect to T3 Code or OpenCode
 
-Merge the local provider from [the example](tools/windows_16gb_gate/opencode.example.json) into your OpenCode configuration. Point it to `http://127.0.0.1:19090/v1` for the gate, or the actual port of a direct server. The example defaults to Medium. On Qwen4, Medium and High both request the same [High reasoning level](docs/configuration/models.md). None, Low and Max are the other distinct options.
+Merge the local provider from [the example](tools/windows_16gb_gate/opencode.example.json) into your OpenCode configuration. Point it to `http://127.0.0.1:19090/v1` for the gate, or the actual port of a direct server. The example defaults to Medium, sets `limit.input: 131072` for earlier compaction inside the 256K window, and includes a destructive-command `permissions` deny-list for safety with uncensored models. On Qwen4, Medium and High both request the same [High reasoning level](docs/configuration/models.md). None, Low and Max are the other distinct options.
+
+---
+
+## Basalt 0.8.0 Benchmarks (RTX 5080 16 GB · Ryzen 9 9900X · 32 GB DDR5-5600 · NVMe SSD)
+
+Measured on **`Qwen4-35B-A3B-Unbound-NVFP4.basalt`** (v1.4, `32.02 GiB`, `262,144` max context, `--kv nvfp4`, `--drafter dflash2`, greedy). Full tables — including memory lifecycle, local LoRA trial results, and verification — are in [tools/windows_16gb_gate/README.md](tools/windows_16gb_gate/README.md).
+
+| Profile | Python tok/s | Rust tok/s | Peak working set | Min free GPU VRAM |
+|---|---:|---:|---:|---:|
+| **`fast`** (`8.5 GiB` host experts) | **343.8** | **406.3** | 13,356 MiB | 2,134 MiB |
+| **`balanced`** (`4.75 GiB` host experts) | 93.4 | 166.2 | 9,448 MiB | 2,129 MiB |
+| **`shared`** (`--mmap-experts`) | 49.8 | 112.3 | 8,665 MiB | 2,123 MiB |
+| **Idle unloaded** (after 2 min) | — | — | **34 MiB** | **15,337 MiB** |
+
+- **250K context (`balanced`, 250,754 tok):** warm first read **`21.16 s`** (cold mmap under contention: `113.98 s`); follow-up after full cold reload reusing 250,780/250,808 tokens from 16 GiB SSD cache: **`2.86 s`**.
+- **Why Medium (`high`) reasoning & Unbound 1.4?** On 100 matched tasks (80 coding + 20 real-project repairs, 8,192 cap, `--spec 0 --reproducible`):
+  - **Unbound 1.4 by effort:** Off `72/100` (`15,378` tok) · Low `77/100` (`39,626` tok) · **Medium/High `87/100` (`62,626` tok, 5.98 s median)** · Max `87/100` (`81,483` tok).
+  - **vs. Swift-Qwen4-35B-A3B-Heretic (NVFP4, rev `d68ef63e`):** Swift trailed at every effort (`69/100` off, `83/100` high, `84/100` xhigh) and used **+30.5% to +94.3% more tokens** (`121,709` vs `62,626` at high, hitting the 8,192 cap 4× vs 0×). Fast tool calls tied `96/96`.
+  - **vs. two local rank-8 LoRA adapters (320 coding tasks):** `287/320` vs `290/320` (p=0.648) and `292/320` (p=0.383) at high; both adapters regressed on defect-identification reviews (`5/20` vs `12/20`).
 
 ---
 

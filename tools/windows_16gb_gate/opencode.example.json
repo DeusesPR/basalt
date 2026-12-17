@@ -1,5 +1,24 @@
 {
   "$schema": "https://opencode.ai/config.json",
+  "permissions": [
+    { "action": "shell", "resource": "git push*--force*", "effect": "deny" },
+    { "action": "shell", "resource": "git push* -f*", "effect": "deny" },
+    { "action": "shell", "resource": "git push* +*", "effect": "deny" },
+    { "action": "shell", "resource": "git reset*--hard*", "effect": "deny" },
+    { "action": "shell", "resource": "git clean* -*f*", "effect": "deny" },
+    { "action": "shell", "resource": "rm -*r* ~*", "effect": "deny" },
+    { "action": "shell", "resource": "rm -*r* /*", "effect": "deny" },
+    { "action": "shell", "resource": "rm -*r* .*", "effect": "deny" },
+    { "action": "shell", "resource": "rm -*r* [*]", "effect": "deny" },
+    { "action": "shell", "resource": "find *-delete*", "effect": "deny" },
+    { "action": "shell", "resource": "Remove-Item*-Recurse*C:\\*", "effect": "deny" },
+    { "action": "shell", "resource": "Remove-Item*-Recurse*~*", "effect": "deny" },
+    { "action": "shell", "resource": "Remove-Item*-Recurse*..*", "effect": "deny" },
+    { "action": "shell", "resource": "Remove-Item*-r*C:\\*", "effect": "deny" },
+    { "action": "shell", "resource": "Remove-Item*-r*~*", "effect": "deny" },
+    { "action": "shell", "resource": "rd /s*C:\\*", "effect": "deny" },
+    { "action": "shell", "resource": "rmdir /s*C:\\*", "effect": "deny" }
+  ],
   "provider": {
     "local": {
       "npm": "@ai-sdk/openai-compatible",
@@ -17,6 +36,7 @@
           "attachment": true,
           "limit": {
             "context": 262144,
+            "input": 131072,
             "output": 32768
           },
           "modalities": {
