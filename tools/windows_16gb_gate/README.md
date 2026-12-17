@@ -52,6 +52,10 @@ If the last two consecutive skill reads both repeated successful reads in the sa
 
 For local, single-file HTML tests, install the Python 3.12 Playwright package and Chromium. Copy `opencode/qwen-playtest.cmd` and `opencode/qwen-playtest.py` to `C:\LocalAI\tools`. In the game directory run `C:\LocalAI\tools\qwen-playtest.cmd index.html qa`. Use `--help` for custom inputs. Use a fresh output folder for different capture plans. This offline test blocks external files and network assets, records desktop and touch screenshots and reports page errors. Inspect the screenshots and assert game-specific outcomes separately.
 
+Text can run off the edge inside a canvas that fits the screen. For the largest canvas, each screenshot's `layout.primary_canvas.text_overflow` lists up to eight labels and their estimated overflow in CSS pixels. Check the matching screenshot before changing the game. Scrolling text can intentionally extend past the edge.
+
+The check samples up to 80 ordinary Canvas 2D text draws in the last text frame. It accounts for alignment, translation, scaling and maximum width. It ignores rotations, skew, entirely offscreen text and overflow of two CSS pixels or less. It cannot see text rendered through WebGL, images, separate offscreen surfaces or DOM layout. A warning leaves the exit code unchanged.
+
 ## Verification
 
 ```powershell
@@ -59,6 +63,7 @@ For local, single-file HTML tests, install the Python 3.12 Playwright package an
 .\test-modes.exe qwen-gate.example.cfg
 python -B test_desktop.py .\qwen-gate.exe
 python -B opencode/test_playtest.py
+python -B opencode/test_playtest_text.py
 node opencode/test-workflow.mjs
 ```
 

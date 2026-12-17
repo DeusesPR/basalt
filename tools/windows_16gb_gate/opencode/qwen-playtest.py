@@ -105,6 +105,67 @@ INIT_LOCKDOWN_JS = """
 })();
 """
 
+# Canvas element bounds miss text cut off *inside* a perfectly fitted canvas.
+# Inspect the last text frame in the disposable test page. Preserve the real
+# draw call, skip rotations and keep work and report size bounded.
+CANVAS_TEXT_JS = r"""
+(() => {
+  const proto = globalThis.CanvasRenderingContext2D?.prototype;
+  if (!proto) return;
+  const records = new WeakMap();
+  const measure = proto.measureText, matrix = proto.getTransform;
+  for (const method of ["fillText", "strokeText"]) {
+    const draw = proto[method];
+    proto[method] = function(text, x, y) {
+      const result = Reflect.apply(draw, this, arguments);
+      try {
+        const canvas = this.canvas, time = document.timeline.currentTime;
+        let state = records.get(canvas);
+        if (!state || time !== state.time || state.w !== canvas.width || state.h !== canvas.height) {
+          state = {time, w: canvas.width, h: canvas.height, count: 0, lines: new Map()};
+          records.set(canvas, state);
+        }
+        const max = arguments[3];
+        if (++state.count > 80 || typeof text !== "string" || !text || text.length > 512 ||
+            !Number.isFinite(x) || !Number.isFinite(y) || this.globalAlpha < 0.05 ||
+            (max !== undefined && (!Number.isFinite(max) || max <= 0))) return result;
+        const t = matrix.call(this);
+        if (t.b || t.c || !t.a || !t.d) return result;
+        const m = measure.call(this, text);
+        const scale = max && max < m.width ? max / m.width : 1;
+        // Ink bounds are relative to the selected text alignment and baseline.
+        const x0 = (x - m.actualBoundingBoxLeft * scale) * t.a + t.e;
+        const x1 = (x + m.actualBoundingBoxRight * scale) * t.a + t.e;
+        const y0 = (y - m.actualBoundingBoxAscent) * t.d + t.f;
+        const y1 = (y + m.actualBoundingBoxDescent) * t.d + t.f;
+        const left = Math.min(x0, x1), right = Math.max(x0, x1);
+        const top = Math.min(y0, y1), bottom = Math.max(y0, y1);
+        if (right <= 0 || bottom <= 0 || left >= state.w || top >= state.h ||
+            (left >= 0 && top >= 0 && right <= state.w && bottom <= state.h)) return result;
+        state.lines.set(text, {left: -left, right: right - state.w, top: -top, bottom: bottom - state.h});
+      } catch (_) { /* Diagnostics must not turn a successful draw into an exception. */ }
+      return result;
+    };
+  }
+  Object.defineProperty(window, Symbol.for("qwen-playtest.text"), {value: (canvas, bounds) => {
+    const s = records.get(canvas), issues = [];
+    if (!s || !s.w || !s.h || s.w !== canvas.width || s.h !== canvas.height) return issues;
+    for (const [text, edges] of s.lines) {
+      const overflow_css_px = {};
+      for (const [edge, n] of Object.entries(edges)) {
+        const px = n * (edge === "left" || edge === "right" ? bounds.width / s.w : bounds.height / s.h);
+        if (Number.isFinite(px) && px > 2) overflow_css_px[edge] = Math.round(px * 10) / 10;
+      }
+      if (Object.keys(overflow_css_px).length) {
+        issues.push({text: text.slice(0, 80).toWellFormed(), overflow_css_px});
+        if (issues.length === 8) break;
+      }
+    }
+    return issues;
+  }});
+})();
+"""
+
 SETTLE_RAF_JS = """
 () => new Promise((resolve) => {
   let done = false;
@@ -181,7 +242,8 @@ LAYOUT_INSPECT_JS = """
         height: Math.round(r.height),
         buffer_width: c.width || 0,
         buffer_height: c.height || 0,
-        clipped: Boolean(clipped)
+        clipped: Boolean(clipped),
+        text_overflow: window[Symbol.for("qwen-playtest.text")]?.(c, r) || []
       };
     }
   }
@@ -885,7 +947,7 @@ def run_profile(
                 route.abort("blockedbyclient")
 
         context.route("**/*", handle_route)
-        page.add_init_script(INIT_LOCKDOWN_JS)
+        page.add_init_script(INIT_LOCKDOWN_JS + CANVAS_TEXT_JS)
 
         cdp = context.new_cdp_session(page) if has_touch else None
 
@@ -1159,6 +1221,10 @@ def run_profile(
         "unique_screenshots": len(unique_hashes),
         "blank_screenshots": blank_files,
         "clipped_or_overflow_screenshots": clipped_files,
+        "text_overflow_screenshots": [
+            s["file"] for s in screenshots
+            if ((s.get("layout") or {}).get("primary_canvas") or {}).get("text_overflow")
+        ],
         "snapshot_changed_across_steps": snapshot_changed,
     }
     if custom_actions is None and len(screenshots) >= 3:
@@ -1285,6 +1351,11 @@ def main(argv: list[str] | None = None) -> int:
         if obs["clipped_or_overflow_screenshots"]:
             warnings.append(
                 f"{pname}: viewport overflow or canvas clipping in {', '.join(obs['clipped_or_overflow_screenshots'])}"
+            )
+        if obs["text_overflow_screenshots"]:
+            warnings.append(
+                f"Check {pname} for cut-off canvas text in {', '.join(obs['text_overflow_screenshots'])}. "
+                "See layout.primary_canvas.text_overflow in report.json for text and edges in CSS pixels."
             )
         if rep["test_snapshot_provided"] and obs["snapshot_changed_across_steps"] is False:
             warnings.append(f"{pname}: window.testSnapshot() returned identical state across steps")
