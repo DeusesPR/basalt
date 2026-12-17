@@ -60,4 +60,74 @@ compact(summary)
 assert.equal(summary.system.length, 3)
 assert.match(summary.system.at(-1).text, /\["game-feel","coding-craft"\]/)
 assert.doesNotMatch(JSON.stringify(summary.system), /untrusted-text|failed|invalid/)
-console.log("PASS provider and model isolation, role and tool guards, skill handoff, duplicate prevention")
+
+function reads(...names) {
+  const req = request()
+  for (const [n, name] of names.entries()) {
+    const id = "test-" + n
+    req.messages.push(
+      { role: "assistant", content: [{ type: "tool-call", id, name: "skill", input: { id: name } }] },
+      { role: "tool", content: [{ type: "tool-result", id, name: "skill", result: { type: "text", value: "skill text" } }] }
+    )
+  }
+  return req
+}
+const repeated = () => reads("coding-craft", "studio-sandbox", "coding-craft", "studio-sandbox")
+for (const req of [repeated(), reads("a", "a", "a"), reads("a", "b", "c", "a", "a")]) {
+  const sharedTools = Object.freeze(req.tools)
+  const before = req.messages
+  const snapshot = JSON.stringify(before)
+  context(req)
+  context(req)
+  assert.deepEqual(Object.keys(req.tools), ["write", "shell"])
+  assert.ok(sharedTools.skill)
+  assert.equal(JSON.stringify(before), snapshot)
+  assert.deepEqual(req.messages.slice(0, -1), before.slice(0, -5))
+  assert.equal(req.messages.at(-1).role, "tool")
+  assert.equal(req.messages.at(-1).content[0].id, before.at(-5).content[0].id)
+  assert.match(req.messages.at(-1).content[0].result.value, /^skill text\n\n\[OpenCode\]/)
+  assert.equal(req.system.filter(p => p.text.includes("Repeated skill reads")).length, 1)
+}
+for (const req of [reads("a", "b", "a"), reads("a", "b", "c", "d"), reads("a", "a"), reads("a", "a", "a", "b")]) {
+  context(req)
+  assert.ok(req.tools.skill)
+}
+for (const change of [
+  req => { req.agent = "explore" },
+  req => { req.model.id = "other" },
+  req => { req.model.providerID = "remote" },
+  req => { req.messages.at(-1).content[0].result.type = "error" },
+  req => { req.messages.at(-1).content[0].result.value = "the file changed" },
+  req => { req.messages.at(-2).content[0].id = "different" },
+  req => { req.messages.at(-2).content[0].input.id = "bad\nname" },
+  req => { req.messages.at(-2).content.push({ type: "tool-call", name: "read" }) },
+  req => { req.messages.splice(4, 0, { role: "user", content: "Next request" }) },
+  req => { req.messages[3].content[0].name = "read" },
+  req => { req.messages.push({ role: "tool", content: [{ type: "tool-result", name: "test" }] }) },
+]) {
+  const req = repeated()
+  change(req)
+  context(req)
+  assert.ok(req.tools.skill)
+}
+const noTools = repeated()
+noTools.tools = {skill: {}}
+context(noTools)
+assert.deepEqual(noTools.tools, {})
+assert.match(noTools.system.at(-1).text, /No tools are available/)
+const withText = repeated()
+withText.messages.at(-2).content.push({type: "text", text: "I found a rendering bug."})
+context(withText)
+assert.equal(withText.messages.length, 8)
+assert.equal(withText.messages.at(-2).content.at(-1).text, "I found a rendering bug.")
+const rich = repeated()
+for (const m of rich.messages) {
+  if (m.role === "tool") m.content[0].result = {type: "content", value: [{type: "text", text: "from file"}]}
+}
+const richOriginal = rich.messages
+context(rich)
+assert.equal(richOriginal.at(-1).content[0].result.value.length, 1)
+assert.equal(rich.messages.at(-1).content[0].result.value[0].text, "from file")
+assert.match(rich.messages.at(-1).content[0].result.value[1].text, /Skill loading is complete/)
+assert.doesNotMatch(JSON.stringify(rich.system), /from file/)
+console.log("PASS model isolation, role and tool guards, skill handoff, repeated skill reads and recovery")

@@ -79,7 +79,7 @@ Follow [the gate instructions](tools/windows_16gb_gate/README.md). Compile `qwen
 
 ### 5. Connect to T3 Code or OpenCode
 
-Merge the local provider from [the example](tools/windows_16gb_gate/opencode.example.json) into your OpenCode configuration. Point it to `http://127.0.0.1:19090/v1` for the gate, or the actual port of a direct server. The example uses Medium by default and offers None, Low, Medium, High and Max.
+Merge the local provider from [the example](tools/windows_16gb_gate/opencode.example.json) into your OpenCode configuration. Point it to `http://127.0.0.1:19090/v1` for the gate, or the actual port of a direct server. The example defaults to Medium. On Qwen4, Medium and High both request the same [High reasoning level](docs/configuration/models.md). None, Low and Max are the other distinct options.
 
 ---
 

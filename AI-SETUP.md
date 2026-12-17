@@ -86,7 +86,7 @@ Create an NVMe conversation cache directory (e.g. `cache\qwen-conv`).
 ## Step 5: Configure Mode B (On-Demand Gate) & OpenCode (If Requested)
 
 - Compile `qwen-gate.cs` with `desktop.cs` and use [the desktop gate instructions](tools/windows_16gb_gate/README.md). Point `basalt_dir` to the runtime containing `.venv`, `serve` and `bin`. Keep the legacy MSI4 adapter only for configurations without `basalt_dir`.
-- Merge the example provider into the existing OpenCode configuration. Keep one Qwen4 entry, the context and output limits, and all five explicit effort variants. The optional workflow plugin applies to `local/qwen4` in OpenCode 2.
+- Merge the example provider into the existing OpenCode configuration. Keep one Qwen4 entry, the context and output limits, and all five explicit effort variants. Explain that the Medium default and High select the [same Qwen4 setting](docs/configuration/models.md). Max requests the next level up. The optional workflow plugin applies to `local/qwen4` in OpenCode 2.
 
 ---
 

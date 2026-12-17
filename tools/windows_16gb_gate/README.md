@@ -42,9 +42,13 @@ Invoke-RestMethod "$gate/gate/unload" -Method Post
 
 ## OpenCode 2 and T3 Code
 
-Merge the local model from `opencode.example.json` into the existing OpenCode config. Preserve unrelated providers. The example uses OpenCode 2.5.1's compatibility reader, local vision and tools, a 262,144-token context, a 32,768-token output limit, medium default reasoning and five explicit effort variants. Direct requests without an effort setting use the engine default of low.
+Merge the local model from `opencode.example.json` into the existing OpenCode config. Preserve unrelated providers. The example uses OpenCode 2.5.1's compatibility reader, local vision and tools, a 262,144-token context and a 32,768-token output limit.
+
+OpenCode defaults to Medium. The Qwen4 [encoder](../../serve/models/qwen4.py) maps both Medium and High to `high`. Max selects `xhigh`, Low selects `low`, and None switches thinking off. A direct API request with no effort specified uses this gate's Low default. The loaded engine's [model listing](../../docs/configuration/models.md) reports the distinct levels.
 
 Copy the `opencode/qwen-workflow` directory into `%USERPROFILE%\.config\opencode\plugins`. Use an OpenCode session with that plugin loaded. The plugin scopes its guidance to `local/qwen4`. It uses discovered skills on demand, asks for evidence of testing and helps the compactor preserve decisions, exact identifiers, checks and recent skill IDs. It runs no tests on its own. Built-in compaction still controls summarization and can lose details. Keep important decisions and repeatable tests in the project.
+
+If the last two consecutive skill reads both repeated successful reads in the same sequence, the plugin hides the skill tool for one model request. It checks up to eight uninterrupted reads. A new user message, a different tool, a failed read or a batch of calls ends the sequence. Other tools and the saved conversation are unchanged. Run `node opencode/test-workflow.mjs` from this directory to test the hook.
 
 For local, single-file HTML tests, install the Python 3.12 Playwright package and Chromium. Copy `opencode/qwen-playtest.cmd` and `opencode/qwen-playtest.py` to `C:\LocalAI\tools`. In the game directory run `C:\LocalAI\tools\qwen-playtest.cmd index.html qa`. Use `--help` for custom inputs. Use a fresh output folder for different capture plans. This offline test blocks external files and network assets, records desktop and touch screenshots and reports page errors. Inspect the screenshots and assert game-specific outcomes separately.
 
