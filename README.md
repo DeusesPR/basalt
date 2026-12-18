@@ -74,7 +74,7 @@ mkdir cache\qwen-conv
   --model C:\path\to\Qwen4-35B-A3B-Unbound-NVFP4.basalt ^
   --host 127.0.0.1 --port 18080 --alias qwen4 ^
   --max-running 1 --max-context 262144 --kv nvfp4 --ple-io direct --drafter dflash2 ^
-  --ram-reserve-mib 3072 --reasoning-effort high --temperature 0.2 --top-p 0.85 --vision dynamic ^
+  --ram-reserve-mib 3072 --reasoning-effort high --temperature 0.6 --top-p 0.95 --vision dynamic ^
   --vram-reserve-mib 1536 --resident-budget-gib 8.5 --checkpoint-pool-mib 256 ^
   --conversation-cache-mib 1024 --conversation-cache-disk-mib 16384 --conversation-cache-disk-min-tokens 2048 ^
   --conversation-cache-dir cache\qwen-conv --conversation-cache-disk-queue-mib 2176 ^

@@ -86,6 +86,17 @@ Hardware: RTX 5080 16 GB, Ryzen 9 9900X, 32 GB (31.1 GB usable) DDR5-5600, NVMe 
 
 - **`#2822` park/resume parity (`--adapt-swaps 0 --spec 0`, `file_backed_vram=1`):** shrinking `5708 -> 3033` slots (`6,189 MiB` free VRAM) and regrowing `3033 -> 5708` slots (`1,675 MiB` free VRAM) produced identical 128-token greedy outputs (`542/542` chars) with uncached 308-token net prompt read `178 ms` before vs `141 ms` after.
 
+### Sampling A/B with DFlash 2 on Basalt 0.9.0 (`high` effort, 100 tasks, `seed=42`, `top_k=20`, `max_tokens=8192`)
+
+Same 80 coding exercises + 20 isolated project repairs on live `fast` flags (`--vram-reserve-mib 1536`, `auto` `11` workers, DFlash 2 on):
+
+| Sampling | Coding | Project | Combined | Total tokens | Truncated | Total s (median) | Mean `tg` tok/s (median) | Mean `acc` / `dl` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `--temperature 0.2 --top-p 0.85` | 67/80 | 16/20 | 83/100 | 66,884 | 0 | 194.67 s (1.377 s) | 404.27 (402.20) | 76.40% / 4.45 |
+| **`--temperature 0.6 --top-p 0.95`** | **70/80** | 16/20 | **86/100** | 67,175 | 0 | **180.54 s** (1.318 s) | **428.04** (421.35) | 76.13% / 4.36 |
+
+Paired delta (`0.6/0.95` vs `0.2/0.85`): **+8 / −5 (+3 combined, `exact_p = 0.581`)** — coding `+7 / −4`, project `+1 / −1`. Within single-seed variance on accuracy, with virtually unchanged DFlash 2 acceptance (`76.13%` vs `76.40%`), zero truncations, and faster wall-clock completion; adopted `--temperature 0.6 --top-p 0.95` as the default.
+
 ### Basalt 0.8.0 reference live throughput and memory (`fast` vs `balanced` vs `shared`)
 
 | Profile | Python tok/s | Rust tok/s | Peak working set | Min free GPU memory |
