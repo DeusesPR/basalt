@@ -15,7 +15,9 @@
 #include <deque>
 #include <exception>
 #include <filesystem>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <thread>
 #include <unordered_map>
@@ -42,65 +44,61 @@ constexpr uint32_t WAYS = 8;
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
 constexpr double COLLECT_SPIN_US = 2000;   // how long `collect` spins before it sleeps on the condition variable
 
-/// Set-associative row cache: 8 ways per set, 2-bit Clock replacement inside a set. Bounded by construction.
+/// Eight-way LRU. Each set keeps the most recent tag first. Slots never move.
 struct RowCache {
+    struct Entry { uint32_t row = EMPTY, slot = 0; };
+    static constexpr size_t block_rows = 4096;
+    std::vector<Entry> index;
+    std::vector<std::unique_ptr<uint8_t[]>> blocks;
+    size_t width = 0;
+
     uint64_t sets = 0;
-    uint32_t rb = ROW_BYTES;        // bytes per row
-    std::vector<uint32_t> keys;     // sets * WAYS
-    std::vector<uint8_t> data;      // sets * WAYS * rb
-    std::vector<uint8_t> next;      // per-set replacement pointer
-    mutable std::vector<uint8_t> ref; // per-way 2-bit saturating usage counter (0..3)
     uint64_t used = 0;
 
-    void init(uint64_t rows, uint32_t row_bytes = ROW_BYTES) {
+    void init(uint64_t rows, uint32_t rb = ROW_BYTES) {
         sets = rows / WAYS;
-        rb = row_bytes;
-        keys.assign(sets * WAYS, EMPTY);
-        data.assign(sets * WAYS * rb, 0);
-        next.assign(sets, 0);
-        ref.assign(sets * WAYS, 0);
         used = 0;
+        const size_t capacity = sets * WAYS;
+        width = rb;
+        index = std::vector<Entry>(capacity);
+        blocks = decltype(blocks)((capacity + block_rows - 1) / block_rows);
     }
-    static uint64_t mix(uint32_t r) {
-        uint64_t x = r * 0x9E3779B97F4A7C15ull;
-        return x ^ (x >> 29);
+    uint8_t* address(uint32_t slot) {
+        return blocks[slot / block_rows].get() + (slot % block_rows) * width;
     }
-    const uint8_t* find(uint32_t row) const {
-        if (sets == 0) return nullptr;
-        const uint64_t s = mix(row) % sets;
-        for (uint32_t w = 0; w < WAYS; ++w) {
-            const size_t idx = s * WAYS + w;
-            if (keys[idx] == row) {
-                if (ref[idx] < 3) ++ref[idx];
-                return &data[idx * rb];
+    // Only the index is eager. Allocate packed blocks as new slots fill, not one block per hash bucket.
+    // A miss already has the bytes in the caller's buffer, so a failed allocation can skip caching.
+    // All lookups and insertions hold the reader mutex.
+    uint8_t* touch(uint32_t row, const uint8_t* src) {
+        if (!sets) return nullptr;
+        const uint64_t x = row * 0x9E3779B97F4A7C15ull;
+        const size_t set = (x ^ (x >> 29)) % sets;
+        Entry* first = index.data() + set * WAYS;
+        size_t i = 0;
+        while (i < WAYS && first[i].row != row && first[i].row != EMPTY) ++i;
+        const bool hit = i < WAYS && first[i].row == row;
+        if (i == WAYS) --i;
+        uint32_t slot = first[i].slot;
+        if (!hit) {
+            if (!src) return nullptr;
+            if (first[i].row == EMPTY) {
+                slot = uint32_t(used);
+                const size_t b = slot / block_rows;
+                if (!blocks[b]) {
+                    const size_t count = std::min(block_rows, index.size() - b * block_rows);
+                    blocks[b].reset(new(std::nothrow) uint8_t[count * width]);
+                    if (!blocks[b]) return nullptr;
+                }
+                ++used;
             }
+            std::memcpy(address(slot), src, width);
         }
-        return nullptr;
+        for (; i; --i) first[i] = first[i - 1];
+        first[0] = {row, slot};
+        return address(slot);
     }
-    void insert(uint32_t row, const uint8_t* bytes) {
-        if (sets == 0) return;
-        const uint64_t s = mix(row) % sets;
-        for (uint32_t w = 0; w < WAYS; ++w) {
-            const size_t idx = s * WAYS + w;
-            if (keys[idx] == row) {
-                if (ref[idx] < 3) ++ref[idx];
-                return;
-            }
-        }
-        uint32_t w = next[s] % WAYS;
-        for (uint32_t step = 0; step < WAYS * 4; ++step) {
-            const size_t idx = s * WAYS + w;
-            if (keys[idx] == EMPTY || ref[idx] == 0) break;
-            --ref[idx];
-            w = (w + 1) % WAYS;
-        }
-        next[s] = (uint8_t) ((w + 1) % WAYS);
-        const size_t victim = s * WAYS + w;
-        if (keys[victim] == EMPTY) ++used;
-        keys[victim] = row;
-        ref[victim] = 1;
-        std::memcpy(&data[victim * rb], bytes, rb);
-    }
+    const uint8_t* find(uint32_t row) { return touch(row, nullptr); }
+    void insert(uint32_t row, const uint8_t* bytes) { touch(row, bytes); }
 };
 
 struct Use {
@@ -110,10 +108,82 @@ struct Use {
     uint32_t bytes;        // the whole row, or its part on this page when the row straddles two pages
 };
 
+struct UseList {
+    Use first{};
+    bool has_first = false;
+    std::vector<Use> extra;
+
+    bool empty() const { return !has_first; }
+    size_t size() const { return (has_first ? 1u : 0u) + extra.size(); }
+    void clear() {
+        has_first = false;
+        extra.clear();
+    }
+    void reserve(size_t n) {
+        if (n > 1) extra.reserve(n - 1);
+    }
+    void push_back(const Use& u) {
+        if (!has_first) {
+            first = u;
+            has_first = true;
+        } else {
+            extra.push_back(u);
+        }
+    }
+    const Use& operator[](size_t i) const { return i == 0 ? first : extra[i - 1]; }
+};
+
+template <class T, size_t N>
+struct SmallPod {
+    T fixed[N];
+    std::vector<T> heap;
+    size_t count = 0;
+    bool on_heap = false;
+
+    T* data() { return on_heap ? heap.data() : fixed; }
+    const T* data() const { return on_heap ? heap.data() : fixed; }
+    size_t size() const { return on_heap ? heap.size() : count; }
+    bool empty() const { return size() == 0; }
+    T* begin() { return data(); }
+    T* end() { return data() + size(); }
+    const T* begin() const { return data(); }
+    const T* end() const { return data() + size(); }
+    T& operator[](size_t i) { return data()[i]; }
+    const T& operator[](size_t i) const { return data()[i]; }
+    void spill(size_t cap) {
+        const size_t n = std::min(count, N);
+        heap.reserve(std::max(cap, n));
+        for (size_t i = 0; i < n; ++i) heap.push_back(fixed[i]);
+        on_heap = true;
+    }
+    void reserve(size_t cap) {
+        if (on_heap) heap.reserve(cap);
+        else if (cap > N) spill(cap);
+    }
+    void resize(size_t n) {
+        if (on_heap) {
+            heap.resize(n);
+        } else if (n <= N) {
+            count = n;
+        } else {
+            spill(n);
+            heap.resize(n);
+        }
+    }
+    void push_back(const T& v) {
+        if (!on_heap && count < N) {
+            fixed[count++] = v;
+        } else {
+            if (!on_heap) spill(std::max<size_t>(N * 2, count + 1));
+            heap.push_back(v);
+        }
+    }
+};
+
 struct Job {
     uint64_t offset = 0;   // aligned file offset of one page
     uint32_t ticket = 0;
-    std::vector<Use> uses;
+    UseList uses;
     double issued_us = 0;
     bool keepalive = false;// no rows and no ticket: it only keeps the SSD awake (`set_keepalive`)
 };
@@ -172,6 +242,8 @@ struct PleReader::Impl {
         double submit_us;
     };
     std::vector<Sent> sending;            // the worker's batch of slots being submitted
+    std::vector<platform::ReadRequest> batch_reqs;
+    std::vector<size_t> batch_idx;
 
     uint8_t* slot_buf(uint32_t s) { return slab + (size_t) s * PAGE; }
     /// Tells collectors that a ticket may have completed or the reader failed (`mu` held or not).
@@ -211,14 +283,36 @@ struct PleReader::Impl {
         lk.unlock();
         std::string serr;
         bool row_failed = false;
-        for (Sent& x : sending) {
-            if (row_failed) break;                 // the rest stay unsent
-            Job& j = inflight[x.slot];
-            j.issued_us = now_us();
-            std::string kerr;
-            x.ok = file.submit(j.offset, slot_buf(x.slot), PAGE, x.slot, j.keepalive ? kerr : serr);
-            x.submit_us = now_us() - j.issued_us;
-            if (!x.ok && !j.keepalive) row_failed = true;
+        batch_reqs.clear();
+        batch_idx.clear();
+        for (size_t i = 0; i < sending.size(); ++i) {
+            const Job& j = inflight[sending[i].slot];
+            if (!j.keepalive) {
+                batch_reqs.push_back(platform::ReadRequest{j.offset, slot_buf(sending[i].slot), PAGE, sending[i].slot});
+                batch_idx.push_back(i);
+            }
+        }
+        if (!batch_reqs.empty()) {
+            const double t0 = now_us();
+            const size_t ok_n = file.submit_batch(batch_reqs.data(), batch_reqs.size(), serr);
+            const double dt = now_us() - t0;
+            for (size_t i = 0; i < ok_n; ++i) {
+                Sent& x = sending[batch_idx[i]];
+                inflight[x.slot].issued_us = t0;
+                x.ok = true;
+                x.submit_us = (i == 0) ? dt : 0.0;
+            }
+            if (ok_n < batch_reqs.size()) row_failed = true;
+        }
+        if (!row_failed) {
+            for (Sent& x : sending) {
+                Job& j = inflight[x.slot];
+                if (!j.keepalive) continue;
+                j.issued_us = now_us();
+                std::string kerr;
+                x.ok = file.submit(j.offset, slot_buf(x.slot), PAGE, x.slot, kerr);
+                x.submit_us = now_us() - j.issued_us;
+            }
         }
         lk.lock();
         for (const Sent& x : sending) {
@@ -288,7 +382,8 @@ struct PleReader::Impl {
             return true;
         }
         if (!c.ok) {
-            error = "PleReader: a table read failed";
+            error = "PleReader: a table read failed at offset " + std::to_string(j.offset) + " (" +
+                    platform::os_error_text(c.os_error) + ")";
             cancel_queued();
             j.uses.clear();
             auto it = tickets.find(j.ticket);
@@ -299,7 +394,8 @@ struct PleReader::Impl {
         record_latency(now_us() - j.issued_us);
         stats.bytes += c.bytes;
         const uint8_t* buf = slot_buf(s);
-        for (const Use& u : j.uses) {
+        for (size_t ui = 0; ui < j.uses.size(); ++ui) {
+            const Use& u = j.uses[ui];
             if (u.in_page + u.bytes > c.bytes) {
                 error = "PleReader: short read inside the table";
                 cancel_queued();
@@ -310,7 +406,8 @@ struct PleReader::Impl {
                 return false;
             }
         }
-        for (const Use& u : j.uses) {
+        for (size_t ui = 0; ui < j.uses.size(); ++ui) {
+            const Use& u = j.uses[ui];
             std::memcpy(u.dst, buf + u.in_page, u.bytes);
             if (u.bytes == row_bytes && cache_insert_on) cache.insert(u.row, buf + u.in_page);
         }
@@ -393,8 +490,8 @@ struct PleReader::Impl {
                 else { timeout = 0; nap_us = earliest; }
             }
             lk.unlock();
-            Completion got[64];
-            const int n = file.wait(got, 64, timeout);
+            Completion got[256];
+            const int n = file.wait(got, 256, timeout);
             if (n == 0 && nap_us > 0.0)
                 std::this_thread::sleep_for(std::chrono::microseconds(std::max<int64_t>(50, (int64_t) nap_us)));
             lk.lock();
@@ -434,6 +531,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     close();
     if (max_inflight == 0 || max_inflight > 1024) { err = "PleReader: max_inflight must be 1..1024"; return false; }
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
+    if (cache_rows > UINT32_MAX) { err = "PleReader: too many cache slots"; return false; }
     // the table is a section of the model file, which the expert source maps and the loaders read
     if (!impl_->file.open(path, err, 0, /*mapped_elsewhere=*/true)) return false;
     impl_->row_bytes = row_bytes;
@@ -460,7 +558,13 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->inflight.assign(max_inflight, Job{});
     impl_->free_slots.clear();
     for (uint32_t s = max_inflight; s-- > 0;) impl_->free_slots.push_back(s);
-    impl_->cache.init(cache_rows, row_bytes);
+    try {
+        impl_->cache.init(cache_rows, row_bytes);
+    } catch (const std::bad_alloc&) {
+        err = "PleReader: cannot allocate row cache index";
+        close();
+        return false;
+    }
     impl_->error.clear();
     impl_->keep_us = 0;
     impl_->last_issue_us = impl_->last_read_us = 0;
@@ -585,7 +689,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         uint32_t row;
         uint8_t* dst;
     };
-    std::vector<Miss> miss;
+    SmallPod<Miss, 256> miss;
     std::unique_lock<std::mutex> lk(m.mu);
     const uint32_t id = m.next_ticket++;
     if (m.next_ticket == 0) m.next_ticket = 1;
@@ -624,7 +728,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         uint64_t page;
         Use use;
     };
-    std::vector<Part> parts;
+    SmallPod<Part, 320> parts;
     parts.reserve(miss.size() + miss.size() / 16 + 1);
     std::vector<std::pair<uint32_t, uint8_t*>> split;
     for (const Miss& x : miss) {
@@ -636,7 +740,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         }
     }
     std::stable_sort(parts.begin(), parts.end(), [](const Part& a, const Part& b) { return a.page < b.page; });
-    std::vector<uint32_t> start;          // the first entry of `parts` for each unique page, then the end
+    SmallPod<uint32_t, 321> start;        // the first entry of `parts` for each unique page, then the end
     start.reserve(parts.size() + 1);
     for (size_t i = 0; i < parts.size(); ++i)
         if (i == 0 || parts[i].page != parts[i - 1].page) start.push_back((uint32_t) i);
@@ -645,7 +749,8 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     // The reads go out in a pseudo-random order over the whole request: a drive serves scattered pages faster
     // than one ascending sweep, and two adjacent pages read together stall each other. The order depends only
     // on the page count (fixed-seed Fisher-Yates); every row still lands at its own `dst`.
-    std::vector<uint32_t> order(pages);
+    SmallPod<uint32_t, 320> order;
+    order.resize(pages);
     for (size_t i = 0; i < pages; ++i) order[i] = (uint32_t) i;
     uint64_t seed = 0x9E3779B97F4A7C15ull;
     for (size_t i = pages; i > 1; --i) {
@@ -658,11 +763,10 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     }
     // Planned reads go to the worker in batches while the rest are planned, so the drive starts at once.
     constexpr size_t kBatch = 1024;
-    std::vector<Job> jobs;
-    jobs.reserve(std::min(pages, kBatch));
     bool first_batch = true;
     const uint64_t dedup = parts.size() - pages;
-    auto flush = [&](bool last) {
+    auto enqueue_range = [&](size_t p0, size_t p1, bool last) {
+        const size_t n_batch = p1 - p0;
         lk.lock();
         TicketState& ts = m.tickets[id];
         if (first_batch) {
@@ -673,11 +777,20 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         first_batch = false;
         // after a read failed the reader takes no more work: these pages count as done (collect reports it)
         const bool failed = !m.error.empty();
-        if (failed) ts.pending -= std::min<uint32_t>(ts.pending, (uint32_t) jobs.size());
-        else for (Job& j : jobs) m.queue.push_back(std::move(j));
-        const bool any = !failed && !jobs.empty();
+        if (failed) {
+            ts.pending -= std::min<uint32_t>(ts.pending, (uint32_t) n_batch);
+        } else {
+            for (size_t p = p0; p < p1; ++p) {
+                const uint32_t a = start[order[p]], b = start[order[p] + 1];
+                Job& j = m.queue.emplace_back();
+                j.ticket = id;
+                j.offset = parts[a].page;
+                j.uses.reserve(b - a);
+                for (uint32_t i = a; i < b; ++i) j.uses.push_back(parts[i].use);
+            }
+        }
+        const bool any = !failed && n_batch > 0;
         if (failed) m.signal_done();
-        jobs.clear();
         lk.unlock();
         if (any) {
             m.cv_work.notify_one();
@@ -686,17 +799,14 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             m.signal_done();
         }
     };
-    for (size_t p = 0; p < pages; ++p) {
-        if (jobs.size() == kBatch) flush(false);
-        const uint32_t a = start[order[p]], b = start[order[p] + 1];
-        Job j;
-        j.ticket = id;
-        j.offset = parts[a].page;
-        j.uses.reserve(b - a);
-        for (uint32_t i = a; i < b; ++i) j.uses.push_back(parts[i].use);
-        jobs.push_back(std::move(j));
+    if (pages == 0) {
+        enqueue_range(0, 0, true);
+    } else {
+        for (size_t p0 = 0; p0 < pages; p0 += kBatch) {
+            const size_t p1 = std::min(pages, p0 + kBatch);
+            enqueue_range(p0, p1, p1 == pages);
+        }
     }
-    flush(true);
     return Ticket{id};
 }
 
@@ -783,7 +893,10 @@ void PleReader::reset_stats() {
     m.ring_pos = 0;
 }
 uint64_t PleReader::cache_capacity() const { return impl_->cache.sets * WAYS; }
-uint64_t PleReader::cache_size() const { return impl_->cache.used; }
+uint64_t PleReader::cache_size() const {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->cache.used;
+}
 
 void PleReader::set_cache_insert(bool enabled) {
     std::lock_guard<std::mutex> lk(impl_->mu);
@@ -791,8 +904,10 @@ void PleReader::set_cache_insert(bool enabled) {
 }
 
 namespace {
-struct PleCacheFileHeaderV2 {
-    uint64_t magic = 0x32454C50544C5342ULL;   // "BSLTPLE2" (sparse + pack header fingerprint)
+constexpr uint64_t kPleCacheMagicV3 = 0x33454C50544C5342ULL;   // "BSLTPLE3" (8-way LRU recency + pack fingerprint)
+
+struct PleCacheFileHeaderV3 {
+    uint64_t magic = kPleCacheMagicV3;
     uint64_t header_hash = 0;
     uint64_t model_file_size = 0;
     uint64_t table_offset = 0;
@@ -804,11 +919,10 @@ struct PleCacheFileHeaderV2 {
     uint64_t checksum = 0;
 };
 
-struct PleSparseMeta {
+struct PleSparseMetaV3 {
     uint32_t key = 0;
     uint8_t way = 0;
-    uint8_t ref = 0;
-    uint16_t pad = 0;
+    uint8_t pad[3]{};
 };
 
 uint64_t fnv1a_words(uint64_t h, const void* p, size_t n) {
@@ -830,43 +944,41 @@ uint64_t fnv1a_words(uint64_t h, const void* p, size_t n) {
 
 bool PleReader::save_cache(const std::string& path, std::string& err) {
     Impl& m = *impl_;
-    PleCacheFileHeaderV2 hdr;
-    std::vector<PleSparseMeta> metas;
-    std::vector<uint8_t> rows_blob, next;
+    PleCacheFileHeaderV3 hdr;
+    std::vector<PleSparseMetaV3> metas;
+    std::vector<uint8_t> rows_blob;
     uint64_t uniq = 0;
     {
         std::lock_guard<std::mutex> lk(m.mu);
-        if (!m.file.is_open() || m.cache.sets == 0 || m.cache.used == 0) return true;
+        if (!m.file.is_open() || m.cache.sets == 0 || m.cache.used == 0 || m.cache.width == 0) return true;
         hdr.header_hash = m.header_hash;
         hdr.model_file_size = m.file.size();
         hdr.table_offset = m.table_offset;
         hdr.n_rows = m.n_rows;
         hdr.sets = m.cache.sets;
         hdr.ways = WAYS;
-        hdr.row_bytes = m.cache.rb;
+        hdr.row_bytes = (uint32_t) m.cache.width;
         uniq = m.rng ^ (uint64_t) now_us();
         metas.reserve((size_t) m.cache.used);
-        rows_blob.reserve((size_t) m.cache.used * m.cache.rb);
-        next = m.cache.next;
-        const size_t n_slots = (size_t) m.cache.sets * WAYS;
-        for (size_t idx = 0; idx < n_slots; ++idx) {
-            const uint32_t k = m.cache.keys[idx];
-            if (k == EMPTY) continue;
-            PleSparseMeta sm;
-            sm.key = k;
-            sm.way = (uint8_t) (idx % WAYS);
-            sm.ref = m.cache.ref[idx];
-            metas.push_back(sm);
-            const uint8_t* src = m.cache.data.data() + idx * m.cache.rb;
-            rows_blob.insert(rows_blob.end(), src, src + m.cache.rb);
+        rows_blob.reserve((size_t) m.cache.used * m.cache.width);
+        for (uint64_t s = 0; s < m.cache.sets; ++s) {
+            for (uint32_t w = 0; w < WAYS; ++w) {
+                const RowCache::Entry& e = m.cache.index[(size_t) s * WAYS + w];
+                if (e.row == EMPTY) continue;
+                PleSparseMetaV3 sm;
+                sm.key = e.row;
+                sm.way = (uint8_t) w;
+                metas.push_back(sm);
+                const uint8_t* src = m.cache.address(e.slot);
+                rows_blob.insert(rows_blob.end(), src, src + m.cache.width);
+            }
         }
     }
     if (metas.empty()) return true;
     hdr.entry_count = metas.size();
     uint64_t h = 0xCBF29CE484222325ULL;
-    h = fnv1a_words(h, metas.data(), metas.size() * sizeof(PleSparseMeta));
+    h = fnv1a_words(h, metas.data(), metas.size() * sizeof(PleSparseMetaV3));
     h = fnv1a_words(h, rows_blob.data(), rows_blob.size());
-    h = fnv1a_words(h, next.data(), next.size());
     hdr.checksum = h;
 
     std::error_code ec;
@@ -876,9 +988,8 @@ bool PleReader::save_cache(const std::string& path, std::string& err) {
     std::FILE* f = std::fopen(tmp.c_str(), "wb");
     if (f == nullptr) { err = "cannot open " + tmp + " for writing"; return false; }
     const bool ok = std::fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
-                    std::fwrite(metas.data(), sizeof(PleSparseMeta), metas.size(), f) == metas.size() &&
+                    std::fwrite(metas.data(), sizeof(PleSparseMetaV3), metas.size(), f) == metas.size() &&
                     std::fwrite(rows_blob.data(), 1, rows_blob.size(), f) == rows_blob.size() &&
-                    std::fwrite(next.data(), 1, next.size(), f) == next.size() &&
                     std::fflush(f) == 0;
     std::fclose(f);
     if (!ok) {
@@ -898,7 +1009,7 @@ bool PleReader::load_cache(const std::string& path, std::string& err) {
     Impl& m = *impl_;
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) return false;
-    PleCacheFileHeaderV2 hdr;
+    PleCacheFileHeaderV3 hdr;
     if (std::fread(&hdr, sizeof(hdr), 1, f) != 1) {
         std::fclose(f);
         err = "truncated header";
@@ -914,10 +1025,10 @@ bool PleReader::load_cache(const std::string& path, std::string& err) {
         expect_off = m.table_offset;
         expect_rows = m.n_rows;
         expect_sets = m.cache.sets;
-        expect_rb = m.cache.rb;
+        expect_rb = (uint32_t) m.cache.width;
     }
     const size_t n_ways = (size_t) expect_sets * WAYS;
-    if (hdr.magic != 0x32454C50544C5342ULL || hdr.header_hash != expect_hhash ||
+    if (hdr.magic != kPleCacheMagicV3 || hdr.header_hash != expect_hhash ||
         hdr.model_file_size != expect_fsize || hdr.table_offset != expect_off ||
         hdr.n_rows != expect_rows || hdr.sets != expect_sets || hdr.ways != WAYS ||
         hdr.row_bytes != expect_rb || hdr.entry_count == 0 || hdr.entry_count > n_ways) {
@@ -926,48 +1037,55 @@ bool PleReader::load_cache(const std::string& path, std::string& err) {
         return false;
     }
     const size_t count = (size_t) hdr.entry_count;
-    std::vector<PleSparseMeta> metas(count);
-    std::vector<uint8_t> rows_blob(count * expect_rb), next((size_t) expect_sets);
+    std::vector<PleSparseMetaV3> metas(count);
+    std::vector<uint8_t> rows_blob(count * expect_rb);
     int tail = EOF;
-    const bool read_ok = std::fread(metas.data(), sizeof(PleSparseMeta), metas.size(), f) == metas.size() &&
+    const bool read_ok = std::fread(metas.data(), sizeof(PleSparseMetaV3), metas.size(), f) == metas.size() &&
                          std::fread(rows_blob.data(), 1, rows_blob.size(), f) == rows_blob.size() &&
-                         std::fread(next.data(), 1, next.size(), f) == next.size() &&
                          (tail = std::fgetc(f)) == EOF;
     std::fclose(f);
     if (!read_ok) { err = "truncated or oversized cache payload"; return false; }
 
     uint64_t h = 0xCBF29CE484222325ULL;
-    h = fnv1a_words(h, metas.data(), metas.size() * sizeof(PleSparseMeta));
+    h = fnv1a_words(h, metas.data(), metas.size() * sizeof(PleSparseMetaV3));
     h = fnv1a_words(h, rows_blob.data(), rows_blob.size());
-    h = fnv1a_words(h, next.data(), next.size());
     if (h != hdr.checksum) { err = "cache checksum mismatch"; return false; }
 
-    std::vector<uint32_t> keys(n_ways, EMPTY);
-    std::vector<uint8_t> data(n_ways * expect_rb, 0), ref(n_ways, 0);
-    for (uint64_t s = 0; s < expect_sets; ++s) next[(size_t) s] %= WAYS;
+    RowCache fresh;
+    try {
+        fresh.init(expect_sets * WAYS, expect_rb);
+    } catch (const std::bad_alloc&) {
+        err = "cannot allocate row cache index";
+        return false;
+    }
+    std::vector<size_t> by_way[WAYS];
+    std::vector<uint8_t> way_seen(n_ways, 0);
     for (size_t i = 0; i < count; ++i) {
-        const PleSparseMeta& sm = metas[i];
+        const PleSparseMetaV3& sm = metas[i];
         if (sm.key == EMPTY || sm.key >= expect_rows || sm.way >= WAYS) {
             err = "invalid sparse row entry";
             return false;
         }
-        const uint64_t s = RowCache::mix(sm.key) % expect_sets;
-        const size_t idx = (size_t) s * WAYS + sm.way;
-        if (keys[idx] != EMPTY) { err = "duplicate slot in sparse cache"; return false; }
-        for (uint32_t w2 = 0; w2 < WAYS; ++w2)
-            if (keys[(size_t) s * WAYS + w2] == sm.key) { err = "duplicate key in set"; return false; }
-        keys[idx] = sm.key;
-        ref[idx] = sm.ref > 3 ? 3 : sm.ref;
-        std::memcpy(data.data() + idx * expect_rb, rows_blob.data() + i * expect_rb, expect_rb);
+        const uint64_t x = (uint64_t) sm.key * 0x9E3779B97F4A7C15ull;
+        const size_t s = (x ^ (x >> 29)) % expect_sets;
+        const size_t idx = s * WAYS + sm.way;
+        if (way_seen[idx]) { err = "duplicate slot in sparse cache"; return false; }
+        way_seen[idx] = 1;
+        by_way[sm.way].push_back(i);
     }
+    for (int w = (int) WAYS - 1; w >= 0; --w) {
+        for (const size_t i : by_way[w]) {
+            if (fresh.touch(metas[i].key, rows_blob.data() + i * expect_rb) == nullptr) {
+                err = "row cache allocation failed during load";
+                return false;
+            }
+        }
+    }
+    if (fresh.used != count) { err = "duplicate key in sparse cache"; return false; }
     {
         std::lock_guard<std::mutex> lk(m.mu);
-        if (m.cache.sets != expect_sets || m.cache.rb != expect_rb) return false;
-        m.cache.keys = std::move(keys);
-        m.cache.data = std::move(data);
-        m.cache.next = std::move(next);
-        m.cache.ref = std::move(ref);
-        m.cache.used = count;
+        if (m.cache.sets != expect_sets || m.cache.width != expect_rb) return false;
+        m.cache = std::move(fresh);
     }
     return true;
 }

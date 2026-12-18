@@ -98,7 +98,8 @@ bool Engine::home_given_up(int64_t live, std::string& e) {
 // `for_sleep` (SLEEP and WAKE): the cache goes to its smallest size and comes back to the same placement, with no
 // request between the two, so neither --vram-elastic (any segmented cache does) nor a peer card's tier stands in
 // the way
-bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply) {
+bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply,
+                          const std::function<bool(std::string&)>& before_reclaim) {
     // `VRAM` alone: the reserve the engine started with (--vram-reserve-mib)
     char* end = nullptr;
     const bool bare = cmd.find_first_not_of(' ', 4) == std::string::npos;
@@ -151,6 +152,21 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
     }
     const int64_t want_free = ((int64_t) reserve << 20) + extra, mapped = xcache.mapped_bytes();
     const int64_t before = xcache.slots();
+    // Release homes of victim-quota-reserved experts (and occupants of reserved slots): they must stay
+    // unbacked across SLEEP/WAKE and reclaim cycles, or the reserve silently converts to backed experts.
+    auto release_quota_homes = [&]() {
+        if (!src.complement_ready()) return;
+        const int64_t quota_hi = src.quota_floor_slots();
+        if (quota_hi <= 0) return;
+        for (size_t j = 0; j < host_res.size(); ++j) {
+            const int64_t layer = (int64_t) j / g.n_expert, ex = (int64_t) j % g.n_expert;
+            if (src.quota_reserved(layer, ex) || (host_res[j] >= 0 && host_res[j] < quota_hi))
+                src.home_release(layer, ex);
+        }
+        for (const auto& [i, slot] : vram_evicted)
+            if (slot < quota_hi)
+                src.home_release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
+    };
     // what stays at least: the prompt path's smallest loan (256 tokens) and the 128 slots it must leave
     const int64_t floor_slots = std::min<int64_t>(xcache.full_slots(), std::max<int64_t>(
         file_backed ? cache_floor_slots() : 0,
@@ -176,8 +192,8 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
                 host_res[i] = basalt::core::kNotResident;
             }
         res_upload();
-        if (!shrunk) return false;
-    } else if (mapped < xcache.full_bytes()) {
+        if (!shrunk) { release_quota_homes(); return false; }
+    } else if (mapped < xcache.full_bytes() || !vram_evicted.empty()) {
         std::string gerr;
         if (!xcache.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
         const int64_t live = xcache.slots();
@@ -190,18 +206,24 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
         };
         std::string ferr;
         std::vector<std::pair<int32_t, int32_t>> keep_out;
-        struct Fill { int32_t slot; const uint8_t* b; int64_t bytes; };
+        struct Fill { int32_t slot; const uint8_t* b; int64_t bytes; int64_t pick; };
         std::vector<Fill> fills;
         std::vector<std::pair<int32_t, int32_t>> reload;
+        std::vector<char> filled(host_res.size(), 0);   // picks queued below; host_res updates land after the sync
         for (const auto& [i, slot] : vram_evicted) {
             if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
             const int64_t layer = i / g.n_expert;
-            int64_t pick = (host_res[(size_t) i] < 0 && fits_slot(slot, layer, i % g.n_expert)) ? i : -1;
+            int64_t pick = (host_res[(size_t) i] < 0 && !filled[(size_t) i] &&
+                            fits_slot(slot, layer, i % g.n_expert)) ? i : -1;
+            // Below the victim quota's floor, only the slot's own expert may refill it: a backed
+            // substitute would spend the reserve the quota exists to keep.
+            if (pick < 0 && slot < src.quota_floor_slots()) { keep_out.emplace_back(i, slot); continue; }
             if (pick < 0) {   // back already (the adaptive tier): the layer's most-routed miss that fits the slot
                 float best = -1.0f;
                 for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                     const size_t j = (size_t) (layer * g.n_expert + ex);
-                    if (host_res[j] >= 0 || (src.complement_ready() && !src.has_resident(layer, ex)) ||
+                    if (host_res[j] >= 0 || filled[j] ||
+                        (!file_backed && src.complement_ready() && !src.has_resident(layer, ex)) ||
                         !fits_slot(slot, layer, ex)) continue;
                     const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
                     if (u > best) { best = u; pick = (int64_t) j; }
@@ -210,24 +232,25 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
             if (pick < 0) continue;
             if (file_backed) {
                 reload.emplace_back((int32_t) pick, slot);
-                host_res[(size_t) pick] = slot;
+                filled[(size_t) pick] = 1;
                 continue;
             }
             const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
             if (b == nullptr) {
                 e = "VRAM: refilling the cache failed: an expert has no RAM copy";
+                release_quota_homes();
                 return false;
             }
-            fills.push_back({slot, b, (int64_t) lay.blob_size(layer, pick % g.n_expert)});
-            host_res[(size_t) pick] = slot;
+            fills.push_back({slot, b, (int64_t) lay.blob_size(layer, pick % g.n_expert), pick});
+            filled[(size_t) pick] = 1;
         }
-        if (file_backed) {
-            const bool filled = refill_slots_bulk(xcache, 0, reload, ferr);
+        if (file_backed && !reload.empty()) {
+            const bool bulk_ok = refill_slots_bulk(xcache, 0, reload, ferr);
             std::string sync_error;
-            if (!xcache.sync_queued(sync_error) || !filled) {
-                for (const auto& entry : reload) host_res[(size_t) entry.first] = basalt::core::kNotResident;
+            if (!bulk_ok || !xcache.sync_queued(sync_error)) {
+                release_quota_homes();
                 relend();
-                e = "VRAM: restoring experts from the model failed: " + (filled ? sync_error : ferr);
+                e = "VRAM: restoring experts from the model failed: " + (bulk_ok ? sync_error : ferr);
                 return false;
             }
         }
@@ -239,33 +262,58 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
         for (const Fill& f : fills) {
             if (repinning && !src.repin_wait(f.b, (uint64_t) f.bytes)) {
                 e = "VRAM: the RAM copy could not be registered again";
+                release_quota_homes();
                 return false;
             }
             if (!xcache.fill_slot_queued(f.slot, f.b, ferr, f.bytes)) {
                 e = "VRAM: refilling the cache failed: " + ferr;
+                release_quota_homes();
                 return false;
             }
         }
+        if (!fills.empty() && !xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; release_quota_homes(); return false; }
+        for (const auto& [pick, slot] : reload) {
+            host_res[(size_t) pick] = slot;
+            xcache.restore(pick / g.n_expert, pick % g.n_expert, slot);   // the shrink retired the cache's entry
+        }
+        for (const Fill& f : fills) {
+            host_res[(size_t) f.pick] = f.slot;
+            xcache.restore(f.pick / g.n_expert, f.pick % g.n_expert, f.slot);   // the shrink retired the cache's entry
+        }
         vram_evicted.swap(keep_out);
-        if (!file_backed && !xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; return false; }
         res_upload();
         relend();
         // the slots hold the experts again: every expert in a slot below the loan has its RAM home freed (the
         // copy is the slots' now: those given up, those the loan range kept, and those the adaptive tier moved
         // back).  The loan's own slots keep theirs: a prompt overwrites them and reads those experts from RAM.
+        // Quota-reserved experts (and occupants of reserved slots) release theirs here too: regrow must not
+        // restore them backed, or the victim reserve is lost.
         if (src.complement_ready()) {
+            // Peer wake copies may still refer to these RAM homes. Wait before moving or freeing them.
+            if (before_reclaim && !before_reclaim(e)) return false;
             const int64_t loan_from = pf_parts.empty() || pf_parts[0].first < 0 ? INT64_MAX : pf_parts[0].first;
+            const int64_t quota_hi = src.quota_floor_slots();
             size_t released = 0;
-            for (size_t j = 0; j < host_res.size(); ++j)
-                if (host_res[j] >= 0 && host_res[j] < loan_from &&
-                    src.home_release((int64_t) j / g.n_expert, (int64_t) j % g.n_expert))
-                    ++released;
+            for (size_t j = 0; j < host_res.size(); ++j) {
+                const int64_t layer = (int64_t) j / g.n_expert, ex = (int64_t) j % g.n_expert;
+                if (src.quota_reserved(layer, ex) ||
+                        (host_res[j] >= 0 && (host_res[j] < loan_from || host_res[j] < quota_hi))) {
+                    if (src.home_release(layer, ex)) ++released;
+                }
+            }
+            // Deferred (not refilled) experts whose slot is in the reserve range lose their homes too:
+            // KV regrow would otherwise restore them backed and spend the reserve.
+            for (const auto& [i, slot] : vram_evicted)
+                if (slot < quota_hi)
+                    src.home_release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
             const uint64_t freed = src.homes_reclaim() + src.homes_compact();
             basalt::log::info("basalt serve", "VRAM: %zu RAM homes released, %.0f MiB freed, %.0f MiB kept for the "
                               "prompt loan (slots from %lld)", released, (double) freed / 1048576.0,
-                              (double) src.homes_bytes() / 1048576.0, (long long) std::min<int64_t>(loan_from, live));
+                              (double) src.homes_bytes() / 1048576.0,
+                              (long long) std::min<int64_t>(loan_from, xcache.slots()));
         }
     }
+    release_quota_homes();
     relend();
     basalt::core::gpu_mem_info(&free_b, &total_b);
     // a SLEEP asks for all the cache can give: the reserve it passes for that is no figure to print
