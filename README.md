@@ -1,8 +1,18 @@
 # Basalt — 16 GB Blackwell Windows Edition
 
-This branch integrates Basalt 0.8.0 with an on-demand Windows launcher for Qwen4-35B-A3B on a 16 GB RTX 5080 and 32 GB of RAM. The NVFP4 Unbound pack uses VRAM, host RAM and NVMe together. Its maximum context here is 262,144 tokens.
+> **TL;DR:** Run **Qwen4-35B-A3B** (native `NVFP4`, 256K context, vision, tools) on a single **16 GB RTX 5080 + 32 GB RAM** Windows PC at **344–406 tok/s** — without sacrificing your desktop. It loads on demand, auto-scales to free RAM, parks idle VRAM after 30 s, and unloads to **34 MiB RAM / 15.3 GiB free VRAM** after 2 min.
 
-The [desktop setup](tools/windows_16gb_gate/README.md) adapts to other applications, releases GPU cache space during short pauses, and stops the model after two idle minutes. It also explains the optional OpenCode 2 workflow for local Qwen.
+### Quick Facts
+- **Tested on:** RTX 5080 16 GB · Ryzen 9 9900X · 32 GB DDR5-5600 · NVMe SSD · Windows 11
+- **Engine:** Basalt **0.8.0** + `qwen-gate.exe` on-demand Windows launcher (`http://127.0.0.1:19090/v1`)
+- **Recommended model:** `Qwen4-35B-A3B-Unbound-NVFP4.basalt` (v1.4, 32.02 GiB, `--drafter dflash2`)
+- **Speed (`NVFP4`):** **344–406 tok/s** (`fast`) · **93–166 tok/s** (`balanced`) · **50–112 tok/s** (`shared`)
+- **250K context:** **21.2 s** warm first read · **2.86 s** follow-up from the 16 GiB SSD cache (even after a full cold reload)
+- **Best setting:** **Medium** reasoning (maps to `high` — **87/100** vs `77/100` on `low`; `Swift-Qwen4-35B-A3B-Heretic` trailed at every level and used **31–94% more tokens**)
+- **Desktop & safety:** 4 auto-profiles (2.75–8.5 GiB host RAM), OpenCode 2 / T3 Code plugin, **128K (`131,072`)** early-compaction target, destructive-command deny-list, and offline HTML game playtester
+- **The catch:** Requires a Blackwell GPU (`sm_120`, RTX 50-series) on Windows and a `.basalt` pack (not GGUF).
+
+**Jump to:** [AI Setup](#option-1-let-your-ai-set-it-up-for-you-recommended) · [Manual Setup](#option-2-5-minute-manual-quick-guide) · [Benchmarks](#basalt-080-benchmarks-rtx-5080-16-gb--ryzen-9-9900x--32-gb-ddr5-5600--nvme-ssd) · [Gate & Full Results](tools/windows_16gb_gate/README.md) · [Under the Hood](#what-changed-under-the-hood-and-ideas-to-push-further)
 
 ---
 
@@ -11,7 +21,7 @@ The [desktop setup](tools/windows_16gb_gate/README.md) adapts to other applicati
 Copy and paste this prompt into **T3 Code, Claude Code, Codex, OpenCode, Cursor, or Gemini**:
 
 ```text
-Clone https://github.com/DeusesPR/basalt (branch msi-5080-desktop-08), read AI-SETUP.md, and inspect my GPU, RAM, and installed Windows build tools.
+Clone https://github.com/DeusesPR/basalt (branch msi-5080), read AI-SETUP.md, and inspect my GPU, RAM, and installed Windows build tools.
 Before installing anything, show me what is already present vs. missing and ask me:
 1) Which Qwen4-35B-A3B .basalt model file I want (or use one I already have), and
 2) Whether I want the simple direct server or the On-Demand 0-VRAM GPU-Sharing Gate.
