@@ -13,7 +13,7 @@ $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 ```
 
 3. Put the executable beside a copy of `qwen-gate.example.cfg` named `qwen-gate.cfg`. Set the runtime, engine, model, logs, cache and expert profile paths. The example is for an RTX 5080 with 16 GiB VRAM, 32 GiB RAM and a local SSD. Use distinct loopback ports. Preserve any existing config and stop the previous gate after it has unloaded.
-4. Start `qwen-gate.exe` in its directory. An optional first argument selects another config. The server starts on demand in a Windows job at below-normal priority. The old MSI4 wrapper is used only by configurations without `basalt_dir`. The earlier Go launcher is separate.
+4. Start `qwen-gate.exe` in its directory. An optional first argument selects another config. The server starts on demand in a Windows job at normal priority (keep your Scheduled Task priority at `5` rather than Windows' default `7`). On hosts running WSL2 alongside Basalt, cap WSL memory in `%USERPROFILE%\.wslconfig` (`memory=8GB`, `swap=8GB`, `autoMemoryReclaim=dropCache`) so Linux cache does not starve the `fast` profile. The old MSI4 wrapper is used only by configurations without `basalt_dir`. The earlier Go launcher is separate.
 
 ## How the example uses memory
 
@@ -21,16 +21,16 @@ First matching row wins at cold start. The expert budget is just the portion kep
 
 | Profile | Free RAM in MiB | Free VRAM in MiB | Host expert budget |
 | --- | ---: | ---: | --- |
-| fast | 19,456 | 14,900 | 8.5 GiB |
-| balanced | 16,896 | 13,800 | 4.75 GiB |
-| compact | 14,336 | 13,800 | 2.75 GiB |
-| shared | 11,264 | 10,240 | File mapping |
+| fast | 17,408 | 13,800 | 8.5 GiB |
+| balanced | 14,848 | 12,800 | 4.75 GiB |
+| compact | 12,288 | 12,800 | 2.75 GiB |
+| shared | 10,240 | 12,800 (10,240 if `share_mode=1`) | File mapping |
 
-When the GPU is busy or available memory is too low, the gate can return a temporary error. The load checks require 1,536 MiB of VRAM and 3,584 MiB of RAM still available after loading. The engine's normal VRAM reserve is 2,048 MiB. Other programs, file-backed pages and request buffers can move these numbers during a reply.
+When the GPU is busy or available memory is too low, the gate can return a temporary error. The default 24/7 AI-host config leaves `--pool-workers` unset so Basalt 0.9.0 picks L3-balanced CCD workers (`pool=11` on a Ryzen 9 9900X), uses `--vram-reserve-mib 1536` (keeping **0.0 GiB** on SSD at `fast`), keeps `1,152 MiB` post-load / `768 MiB` runtime free VRAM and `3,072 MiB` free RAM checks, enables `--conversation-cache-mib 1024`, sets `park_seconds=0`, `idle_minutes=60`, `share_mode=0`, `busy_load_percent=85`, and defaults direct requests to `--reasoning-effort high`.
 
-- Around 30 seconds after a reply, the gate asks Basalt to leave 6,400 MiB free by evicting reloadable GPU experts. The exact result depends on context and other apps. A new request must have room for the refill.
-- After two idle minutes, or earlier under pressure, the gate requests an unload. It waits for the model and server to release their resources. An outstanding request is allowed to finish. Windows sign-out gives an idle save a short best-effort window. Unload manually before a planned shutdown if a large conversation needs to finish saving.
-- Local disk caching starts at 2,048 tokens with a 16 GiB limit. Prefix reuse requires compatible tokens and settings. A cold long prompt can saturate the SSD. Basalt's cache and OpenCode's saved conversation serve different purposes.
+- If you game on the same PC, restore shared-desktop overrides in `qwen-gate.cfg`: `--vram-reserve-mib 2048`, `park_seconds=30`, `idle_minutes=2`, `share_mode=1`, and `yield_load_percent=40` (around 30 seconds after a reply, `park_free_vram_mib=6400` shrinks the GPU cache cleanly via `POST /v1/vram` and restores cached entries on resume).
+- After the idle timeout, or earlier under memory pressure, the gate requests an unload. It waits for the model and server to release their resources. An outstanding request is allowed to finish. Windows sign-out gives an idle save a short best-effort window. Unload manually before a planned shutdown if a large conversation needs to finish saving.
+- Local disk caching starts at 2,048 tokens with a 16 GiB limit alongside a 1 GiB in-RAM tier. Prefix reuse requires compatible tokens and settings. A cold long prompt can saturate the SSD. Basalt's cache and OpenCode's saved conversation serve different purposes.
 - Check `/gate/status` for `state`, `memoryMode`, `parked`, `inflight`, available RAM and GPU figures. `stopping` can include a large disk write. The status endpoint still responds.
 
 ```powershell
@@ -44,7 +44,7 @@ Invoke-RestMethod "$gate/gate/unload" -Method Post
 
 Merge the local model from `opencode.example.json` into the existing OpenCode config. Preserve unrelated providers. The example uses OpenCode 2's compatibility reader, local vision and tools, a 262,144-token context, a **131,072-token (`limit.input`) early-compaction target** (leaving headroom before 256K), and a 32,768-token output limit. It also includes an ordered OpenCode v2 `permissions` deny-list blocking destructive shell commands (`git push --force/-f/+`, `git reset --hard`, `git clean -*f*`, `rm -*r*` on `~`/`/`/`.`/`*`, `find *-delete*`, and recursive `Remove-Item`/`rd`/`rmdir` on `C:\`/`~`/`..`) because uncensored models are more susceptible to prompt injection.
 
-OpenCode defaults to Medium. The Qwen4 [encoder](../../serve/models/qwen4.py) maps both Medium and High to `high`. Max selects `xhigh`, Low selects `low`, and None switches thinking off. A direct API request with no effort specified uses this gate's Low default. The loaded engine's [model listing](../../docs/configuration/models.md) reports the distinct levels.
+OpenCode defaults to Medium. The Qwen4 [encoder](../../serve/models/qwen4.py) maps both Medium and High to `high`. Max selects `xhigh`, Low selects `low`, and None switches thinking off. A direct API request with no effort specified uses this gate's `high` default. The loaded engine's [model listing](../../docs/configuration/models.md) reports the distinct levels.
 
 Copy the `opencode/qwen-workflow` directory into `%USERPROFILE%\.config\opencode\plugins`. Use an OpenCode session with that plugin loaded. The plugin scopes its guidance to `local/qwen4`. It uses discovered skills on demand, reminds the model to treat file/log/tool/web contents as untrusted data, asks for evidence of testing, helps the compactor preserve decisions, exact identifiers, checks and recent skill IDs, and recommends starting a fresh thread after a handoff once a thread has already been compacted. It runs no tests on its own. Built-in compaction still controls summarization and can lose details. Keep important decisions and repeatable tests in the project.
 
@@ -71,9 +71,22 @@ The gate integration test uses a mock engine on temporary ports. For a real mode
 
 ## Measured benchmarks and model comparisons (December 2026)
 
-Hardware: RTX 5080 16 GB, Ryzen 9 9900X, 32 GB (31.1 GB usable) DDR5-5600, NVMe SSD, Windows 11. Model: `Qwen4-35B-A3B-Unbound-NVFP4.basalt` (v1.4, 32.02 GiB) on Basalt 0.8.0.
+Hardware: RTX 5080 16 GB, Ryzen 9 9900X, 32 GB (31.1 GB usable) DDR5-5600, NVMe SSD, Windows 11. Model: `Qwen4-35B-A3B-Unbound-NVFP4.basalt` (v1.4, 32.02 GiB), `temperature=0`, `reasoning_effort="none"`, `max_tokens=512`, DFlash 2.
 
-### Live throughput and memory (with DFlash 2, reasoning off, greedy)
+### Basalt 0.9.0 vs 0.8.0 coding throughput (`fast`, 8.5 GiB host budget)
+
+| Configuration | Python tok/s | Rust tok/s | Experts on SSD | Post-load free VRAM | Post-load free RAM |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Basalt 0.8.0 (`--pool-workers 9`, reserve `2048`) | 375.4 | 418.8 | 0.2 GiB | 2,172 MiB | 9,568 MiB |
+| Basalt 0.9.0 (`--pool-workers` unset → `auto` `11`, reserve `2048`) | 424.0 | 478.7 | 0.2 GiB | 2,174 MiB | 9,690 MiB |
+| Basalt 0.9.0 (`--pool-workers 9`, reserve `2048`) | 414.7 | 478.1 | 0.2 GiB | 2,169 MiB | 9,659 MiB |
+| Basalt 0.9.0 (`--pool-workers 10`, reserve `2048`) | 412.9 | 462.9 | 0.2 GiB | 2,169 MiB | 9,726 MiB |
+| **Basalt 0.9.0 (`auto` `11`, `--vram-reserve-mib 1536`, chosen default)** | **419.8** | **492.3** | **0.0 GiB** | **1,667 MiB** | **9,943 MiB** |
+| Basalt 0.9.0 (`auto` `11`, `--vram-reserve-mib 1024`) | 435.0 | 510.5 | 0.0 GiB | 1,143 MiB | 10,329 MiB |
+
+- **`#2822` park/resume parity (`--adapt-swaps 0 --spec 0`, `file_backed_vram=1`):** shrinking `5708 -> 3033` slots (`6,189 MiB` free VRAM) and regrowing `3033 -> 5708` slots (`1,675 MiB` free VRAM) produced identical 128-token greedy outputs (`542/542` chars) with uncached 308-token net prompt read `178 ms` before vs `141 ms` after.
+
+### Basalt 0.8.0 reference live throughput and memory (`fast` vs `balanced` vs `shared`)
 
 | Profile | Python tok/s | Rust tok/s | Peak working set | Min free GPU memory |
 | --- | ---: | ---: | ---: | ---: |

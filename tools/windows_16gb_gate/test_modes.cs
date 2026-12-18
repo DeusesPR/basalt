@@ -17,22 +17,26 @@ class TestModes
     static void Main(string[] args)
     {
         var c = QwenGateConfig.Load(args[0]);
-        Check(c, 19456, 14900, "fast");
-        Check(c, 19455, 14900, "balanced");
-        Check(c, 19456, 14899, "balanced");
-        Check(c, 16896, 13800, "balanced");
-        Check(c, 16895, 13800, "compact");
-        Check(c, 14336, 13800, "compact");
-        Check(c, 14335, 13800, "shared");
-        Check(c, 19456, 13799, "shared");
-        Check(c, 11264, 10240, "shared");
-        Check(c, 11263, 10240, "busy", 0, true);
-        Check(c, 19456, 10239, "busy", 0, true);
-        Check(c, 20000, 15300, "busy", 65);
-        Check(c, 20000, 15300, "fast", 65, true);
-        Check(c, 20000, 15300, "busy", 0, true, false);
+        Check(c, 17408, 13800, "fast");
+        Check(c, 17407, 13800, "balanced");
+        Check(c, 17408, 13799, "balanced");
+        Check(c, 14848, 12800, "balanced");
+        Check(c, 14847, 12800, "compact");
+        Check(c, 12288, 12800, "compact");
+        Check(c, 12287, 12800, "shared");
+        Check(c, 10240, 12800, "shared");
+        Check(c, 10239, 12800, "busy", 0, true);
+        Check(c, 17408, 12799, "busy", 0, true);
+        Check(c, 20000, 14800, "busy", 85);
+        Check(c, 20000, 14800, "fast", 85, true);
+        Check(c, 20000, 14800, "busy", 0, true, false);
+        c.ShareMode = true;
+        Check(c, 17408, 12799, "shared");
+        Check(c, 11000, 10240, "shared");
+        Check(c, 17408, 10239, "busy", 0, true);
+        c.ShareMode = false;
         c.CompactArgs = "";
-        Check(c, 15000, 14800, "shared");
+        Check(c, 13000, 13500, "shared");
         Console.WriteLine("PASS: four profiles, boundaries, GPU load, missing telemetry and config fallback");
     }
 }

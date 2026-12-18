@@ -113,9 +113,9 @@ partial class QwenGate
             ProcessInfo pi;
             // The venv launcher can start its own interpreter immediately. Attach the whole
             // tree before the first instruction, so a gate exit cannot leave CUDA running.
-            const uint suspended = 4, noWindow = 0x08000000, belowNormal = 0x4000;
+            const uint suspended = 4, noWindow = 0x08000000;
             if (!CreateProcess(python, new StringBuilder(cmd), IntPtr.Zero, IntPtr.Zero, true,
-                               suspended | noWindow | belowNormal, IntPtr.Zero, cfg.BasaltDir, ref startup, out pi))
+                               suspended | noWindow, IntPtr.Zero, cfg.BasaltDir, ref startup, out pi))
                 throw WinError();
             try
             {
