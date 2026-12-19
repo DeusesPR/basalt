@@ -1,6 +1,6 @@
 # Basalt — 16 GB Blackwell Windows Edition
 
-> **TL;DR:** Run **Qwen4-35B-A3B** (native `NVFP4`, 256K context, vision, tools) on a single **16 GB RTX 5080 + 32 GB RAM** Windows PC at **420–492 tok/s** (or **486–559 tok/s** with the monitor moved to the motherboard iGPU and `--vram-reserve-mib 1024`) on **Basalt 0.9.0**. It loads on demand, keeps zero experts on SSD in `fast`, runs at Normal Windows priority, and unloads cleanly to **~16.0 GiB free VRAM** (`0 MiB` desktop usage on iGPU).
+> **TL;DR:** Run **Qwen4-35B-A3B** (native `NVFP4`, 256K context, vision, tools) on a single **16 GB RTX 5080 + 32 GB RAM** Windows PC at **420–492 tok/s** (or **486–559 tok/s** with the monitor moved to the motherboard iGPU and `--vram-reserve-mib 1024`) on **Basalt 0.10.0**. It loads on demand, keeps zero experts on SSD in `fast`, runs at Normal Windows priority, and unloads cleanly to **~16.0 GiB free VRAM** (`0 MiB` desktop usage on iGPU).
 
 ### Quick Facts
 - **Tested on:** RTX 5080 16 GB · Ryzen 9 9900X · 32 GB DDR5-5600 · NVMe SSD · Windows 11
@@ -150,4 +150,4 @@ Tested on `Qwen4-35B-A3B` STQ 2.25 bpw (`23.75 GiB` pack, `262,144` max context,
 
 ## License & Credits
 
-MIT License ([LICENSE](LICENSE), [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)). Built on top of Jesús Gulfo's [Basalt](https://github.com/jesdga95/basalt) inference engine; additional engine Reference docs remain in [`docs/`](docs/).
+MIT License ([LICENSE](LICENSE), [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)). Built on top of Jesús Gulfo's [Basalt](https://github.com/jesdga95/basalt) inference engine; additional engine Reference docs remain in [`docs/`](docs/) and release notes in [docs/changelog/0.10.0.md](docs/changelog/0.10.0.md).

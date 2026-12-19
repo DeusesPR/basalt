@@ -160,6 +160,12 @@ void Engine::warm_pipe_graphs() {
         else
             basalt::log::warn("basalt serve", "pipe batch: verifier %d of A0 A1 B0 B1 lacks its %d-row graphs: the pipeline "
                               "waits for a window to capture them", lack_v, lack_r);
+        // A partial warm-up still needs room for the missing graphs on the first batch.
+        if (lack_v < 0 && pipe_reserve_held_) {
+            release_pipe_reserve();
+            basalt::log::info("basalt serve", "pipe batch: released %d MiB startup reserve (vram_reserve_mib=%d)",
+                              kPipeReserveMib, o.vram_reserve_mib);
+        }
     }
 }
 
@@ -234,8 +240,9 @@ void Engine::warm_prompt_path(Session& s) {
     };
     // (msi fork) Default warm-up to a single 1024-token non-lending pass with repeating tokens and PLE cache insertion
     // paused so startup neither reads 100k random PLE pages nor lends/refills expert slots.  BASALT_WARM_CHUNK overrides
-    // (0 = the full chunk, as upstream); BASALT_WARM_TWO=1 restores the second pass.
-    int64_t warm_chunk = o.prefill_chunk;
+    // (0 = upstream chunk, capping oversized auto warmups at 16384); BASALT_WARM_TWO=1 restores the second pass.
+    constexpr int64_t kWarmChunk = 16384;
+    int64_t warm_chunk = o.prefill_auto ? std::min<int64_t>(o.prefill_chunk, kWarmChunk) : o.prefill_chunk;
     {
         const char* v = std::getenv("BASALT_WARM_CHUNK");
         const int64_t cap_tokens = v != nullptr ? std::atoll(v) : 1024;

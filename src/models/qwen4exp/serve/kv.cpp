@@ -308,7 +308,14 @@ bool Engine::kv_drain(std::string& e) {
     return true;
 }
 
-// the pipelined batch's second chain gives its device memory and its reserve to the KV. The pipeline stays off until a restart.
+void Engine::release_pipe_reserve() {
+    if (!pipe_reserve_held_) return;
+    o.vram_reserve_mib = std::max(0, o.vram_reserve_mib - kPipeReserveMib);
+    pipe_reserve_held_ = false;
+}
+
+// the pipelined batch's second chain gives its device memory and any remaining startup reserve to the KV.
+// The pipeline stays off until a restart.
 bool Engine::pipe_give_back(std::string& e) {
     if (!pipe_batch_on || o.diag_batch_check || pipe_gate_.entered_here()) return false;
     if (chains_[1].unkept) { give_back_due_ = true; return false; }   // round_begin gives back, with nothing in flight
@@ -331,10 +338,11 @@ bool Engine::pipe_give_back(std::string& e) {
     const double after0 = free_mib(home_dev()), after1 = free_mib(dev1);
     pipe_batch_on = stage_alt_ = pipe_ok_ = false;
     chains_[1] = Chain{};
-    o.vram_reserve_mib -= kPipeReserveMib;
+    const int released_reserve = pipe_reserve_held_ ? kPipeReserveMib : 0;
+    release_pipe_reserve();
     regrow_due_ = true;
     basalt::log::info("basalt batch", "pipe batch: off: chain B gave its VRAM to the KV (%.0f MiB cuda0, %.0f MiB cuda1, %d MiB of reserve), until a restart",
-                      after0 - before0, after1 - before1, kPipeReserveMib);
+                      after0 - before0, after1 - before1, released_reserve);
     return true;
 }
 
@@ -409,6 +417,15 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
                 !fits_slot(slot, layer, ex)) continue;
             const float u = gain(j);
             if (u > best) { best = u; pick = j; }
+        }
+        if (pick == kRefillDrop && src.complement_ready()) {
+            // No RAM-backed substitute exists in this layer (e.g. every expert started in VRAM): refill from the pack.
+            for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                const int64_t j = layer * g.n_expert + ex;
+                if (host_res[(size_t) j] >= 0 || queued[(size_t) j] || !fits_slot(slot, layer, ex)) continue;
+                const float u = gain(j);
+                if (u > best) { best = u; pick = j; }
+            }
         }
         return pick;
     };
@@ -661,13 +678,6 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
         if (!drained) {
             if (!kv_drain(e)) return false;
             drained = true;
-            std::string ge;
-            if (pipe_give_back(ge)) {   // chain B's memory is the KV's now: the room is read again
-                driver_oom = false;
-                reserve_b = (effective_reserve_mib() << 20) + headroom;
-                room = read_kv_vram_room(sd.idx, reserve_b);
-                continue;
-            }
         }
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         auto keep_for = [&](int64_t a) {
@@ -690,6 +700,13 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
                 }
             }
             if (best < 0) {
+                std::string ge;
+                if (pipe_give_back(ge)) {   // last resort: chain B's memory is the KV's now
+                    driver_oom = false;
+                    reserve_b = (effective_reserve_mib() << 20) + headroom;
+                    room = read_kv_vram_room(sd.idx, reserve_b);
+                    continue;
+                }
                 kv_short = true;
                 const int64_t want = min_cells > 0 && min_cells < cells ? min_cells : cells;
                 e = "elastic KV: " + std::to_string(want) + " cells of KV (+" +
