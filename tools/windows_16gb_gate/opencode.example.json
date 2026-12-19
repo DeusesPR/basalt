@@ -29,13 +29,13 @@
       },
       "models": {
         "qwen4": {
-          "name": "Qwen4 35B Unbound 1.4 Uncensored (local)",
+          "name": "Qwen4 35B Unbound 1.4 Uncensored (local 0.10)",
           "reasoning": true,
-          "options": { "reasoningEffort": "medium" },
+          "options": { "reasoningEffort": "high" },
           "tool_call": true,
           "attachment": true,
           "limit": {
-            "context": 262144,
+            "context": 163840,
             "input": 131072,
             "output": 32768
           },

@@ -20,8 +20,8 @@ class TestModes
         Check(c, 17408, 13800, "fast");
         Check(c, 17407, 13800, "balanced");
         Check(c, 17408, 13799, "balanced");
-        Check(c, 14848, 12800, "balanced");
-        Check(c, 14847, 12800, "compact");
+        Check(c, 15360, 12800, "balanced");
+        Check(c, 15359, 12800, "compact");
         Check(c, 12288, 12800, "compact");
         Check(c, 12287, 12800, "shared");
         Check(c, 10240, 12800, "shared");

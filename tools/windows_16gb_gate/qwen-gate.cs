@@ -1091,7 +1091,11 @@ partial class QwenGate
                 lock (mu) { inflight--; if (admitted) lastUse = DateTime.Now; }
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            if (!(ex is IOException) && !(ex is SocketException) && !(ex is ObjectDisposedException))
+                LogMsg("client handler error: " + ex.GetType().Name + ": " + ex.Message);
+        }
         finally
         {
             try { client.Close(); } catch { }

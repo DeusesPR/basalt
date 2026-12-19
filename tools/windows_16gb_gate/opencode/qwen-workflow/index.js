@@ -9,6 +9,8 @@ const workflow = [
   "Give short bullet updates. For an ambiguous build, discuss the key design choice before editing unless the user wants you to proceed.",
   "When a listed skill fits, load the most relevant one with the skill tool and apply its checks. After compaction, confirm the latest files and reload a needed skill if its instructions were lost.",
   "For implementation, define observable success, test the result, fix failures and retest. Check numerical claims against the code or measurements, including extremes across a full cycle. State what passed, failed and remains untested.",
+  "Before finishing an edit, verify every referenced identifier, import and type annotation is defined in scope, and modify the requested public function or method directly rather than inventing parallel helpers.",
+  "Check boundary cases (empty or single item, ties and equality, sign or direction, non-ASCII Unicode code points, rectangular dimensions, final iterator element) and run compile, syntax or unit checks; fix any failure from the exact error trace.",
   "For games use gamedev-art-direction for the scene, game-feel for interaction or gamedev-verification for testing as needed. Play beyond the first screen. Check input, scoring, loss, progression and restart.",
   "For visual work, inspect rendered desktop and phone screenshots. Look for empty space, weak hierarchy, unclear silhouettes or contrast, clipping and unreadable text. Improve the weakest part and check the new render before finishing.",
 ].join("\n")
@@ -37,35 +39,58 @@ function succeeded(part) {
   return ["text", "json", "content"].includes(part.result?.type)
 }
 
-// Inspect only uninterrupted, successful skill reads at the end of this request.
-// A user turn, another tool, a failed read or a parallel batch breaks the sequence.
-function repeatingSkills(messages = []) {
+const READ_ONLY_TOOLS = new Set(["skill", "read", "grep", "glob"])
+
+function canonicalInput(name, input) {
+  if (name === "skill") {
+    const id = skillID({ input })
+    return id ? JSON.stringify({ id }) : undefined
+  }
+  try {
+    return JSON.stringify(input ?? {})
+  } catch {
+    return undefined
+  }
+}
+
+// Inspect only uninterrupted, successful read-only tool calls at the end of this request.
+// A user turn, a mutating tool, a failed read or a parallel batch breaks the sequence.
+// Returns { kind: "skill", drop: 4 } for repeated skill cycles or { kind: name, drop: 0 } for 3 identical reads.
+function repeatingReads(messages = []) {
   const reads = []
   for (let i = messages.length - 1; i >= 1 && reads.length < 8; i -= 2) {
     const answer = messages[i], request = messages[i - 1]
     if (answer.role !== "tool" || request.role !== "assistant") break
     if (!Array.isArray(answer.content) || answer.content.length !== 1 || !Array.isArray(request.content)) break
     const result = answer.content[0]
-    if (result.type !== "tool-result" || result.name !== "skill" || !succeeded(result)) break
+    if (result.type !== "tool-result" || !READ_ONLY_TOOLS.has(result.name) || !succeeded(result)) break
     const calls = request.content.filter(part => part.type === "tool-call")
-    if (calls.length !== 1 || calls[0].name !== "skill" || !result.id || calls[0].id !== result.id) break
-    const id = skillID(calls[0])
-    if (!id) break
-    reads.push({ id, result: result.result })
+    if (calls.length !== 1 || calls[0].name !== result.name || !result.id || calls[0].id !== result.id) break
+    const key = canonicalInput(result.name, calls[0].input)
+    if (!key) break
+    reads.push({ name: result.name, key, result: result.result })
   }
-  // Never drop a changed skill, unrelated text, another action or an unmatched result.
-  if (reads.length < 3) return false
-  return reads.slice(0, 2).every(r => reads.slice(2).some(old =>
-    old.id === r.id && JSON.stringify(old.result) === JSON.stringify(r.result)))
+  if (reads.length < 3) return null
+  const sig = r => r.name + "\0" + r.key + "\0" + JSON.stringify(r.result)
+  const latest = reads[0]
+  if (reads.slice(0, 3).every(r => sig(r) === sig(latest))) {
+    return { name: latest.name, drop: latest.name === "skill" ? 4 : 0 }
+  }
+  if (reads.length >= 4 && reads.every(r => r.name === "skill")) {
+    if (reads.slice(0, 2).every(r => reads.slice(2).some(old => sig(old) === sig(r)))) {
+      return { name: "skill", drop: 4 }
+    }
+  }
+  return null
 }
 
-// Keep the data in its original tool role. Some models imitate the preceding calls
-// even with no tools on the request, so make the end of the tool phase explicit.
-function finishReads(messages, note) {
+// Keep the data in its original tool role and preserve event.tools untouched so the prompt
+// prefix cache stays valid across turns (no tool-schema invalidation).
+function finishReads(messages, header, note) {
   const last = messages.at(-1)
   const part = last.content[0]
   const { type, value } = part.result
-  const text = "\n\n[OpenCode] Skill loading is complete. " + note
+  const text = "\n\n[OpenCode] " + header + " " + note
   let updated
   if (type === "text" && typeof value === "string") updated = value + text
   else if (type === "content" && Array.isArray(value)) updated = [...value, { type: "text", text }]
@@ -102,21 +127,27 @@ export default {
   id: "qwen-workflow",
   async setup(ctx) {
     await ctx.session.hook("context", event => {
-      if (!applies(event) || !event.tools?.skill || event.agent === "explore") return
-      if (repeatingSkills(event.messages)) {
-        // Remove duplicated reads from this request only. Keep text and any original results.
-        const suffix = event.messages.slice(-4)
-        if (suffix.every(m => m.role === "tool" || m.content.every(part =>
-          part.type === "tool-call" || part.type === "reasoning" || (part.type === "text" && !part.text?.trim())))) {
-          event.messages = event.messages.slice(0, -4)
+      if (!applies(event) || !event.tools || event.agent === "explore") return
+      const repeated = repeatingReads(event.messages)
+      if (repeated) {
+        if (repeated.drop > 0) {
+          // Remove duplicated skill reads from this request only. Keep text, original results,
+          // and event.tools untouched so the prompt prefix cache stays valid.
+          const suffix = event.messages.slice(-repeated.drop)
+          if (suffix.every(m => m.role === "tool" || m.content.every(part =>
+            part.type === "tool-call" || part.type === "reasoning" || (part.type === "text" && !part.text?.trim())))) {
+            event.messages = event.messages.slice(0, -repeated.drop)
+          }
+          const next = Object.keys(event.tools).some(k => k !== "skill")
+            ? "Continue the task with the next needed step instead of calling skill again."
+            : "Answer the user's request directly in their requested format. Do not call tools."
+          append(event, "Repeated skill reads detected. The instructions are already loaded. " + next)
+          event.messages = finishReads(event.messages, "Skill loading is complete.", next)
+        } else {
+          const next = "The result is unchanged above. Form a new hypothesis, edit or test directly, or answer the user instead of repeating this call."
+          append(event, "Repeated identical read detected (" + repeated.name + "). " + next)
+          event.messages = finishReads(event.messages, "Repeated identical read detected.", next)
         }
-        const { skill, ...remaining } = event.tools
-        event.tools = remaining
-        const next = Object.keys(remaining).length
-          ? "Continue the task with the tools available in this request. The skill tool is temporarily unavailable."
-          : "No tools are available. Answer the user's request directly in their requested format. Do not call tools."
-        append(event, "Repeated skill reads detected. The instructions are already loaded. " + next)
-        event.messages = finishReads(event.messages, next)
         return
       }
       // Stable across normal turns so cached prompt prefixes can be reused.

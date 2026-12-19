@@ -21,16 +21,16 @@ First matching row wins at cold start. The expert budget is just the portion kep
 
 | Profile | Free RAM in MiB | Free VRAM in MiB | Host expert budget |
 | --- | ---: | ---: | --- |
-| fast | 17,408 | 13,800 | 8.5 GiB |
-| balanced | 14,848 | 12,800 | 4.75 GiB |
+| fast | 17,408 | 13,800 | 7.5 GiB |
+| balanced | 15,360 | 12,800 | 6.75 GiB |
 | compact | 12,288 | 12,800 | 2.75 GiB |
 | shared | 10,240 | 12,800 (10,240 if `share_mode=1`) | File mapping |
 
-When the GPU is busy or available memory is too low, the gate can return a temporary error. The default 24/7 AI-host config leaves `--pool-workers` unset so Basalt 0.9.0 picks L3-balanced CCD workers (`pool=11` on a Ryzen 9 9900X), uses `--vram-reserve-mib 1536` (keeping **0.0 GiB** on SSD at `fast`), keeps `1,152 MiB` post-load / `768 MiB` runtime free VRAM and `3,072 MiB` free RAM checks, enables `--conversation-cache-mib 1024`, sets `park_seconds=0`, `idle_minutes=60`, `share_mode=0`, `busy_load_percent=85`, and defaults direct requests to `--reasoning-effort high`.
+When the GPU is busy or available memory is too low, the gate can return a temporary error. The default 24/7 AI-host config targets **Basalt 0.10.0** with `Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt` (`--ple-io direct --ple-row-cache 2097152`), `--kv int8 --max-context 163840` (matching OpenCode's `131,072` input + `32,768` output window), split-temperature decoding (`--thinking-temperature 0.6 --temperature 0.2 --top-p 0.95`), anti-loop guards (`--reasoning-effort high --reasoning-budget-tokens 12288 --answer-room auto --thinking-loop-tokens 192 --thinking-max-codeblocks 8`, keeping `--force-call-on-reopen` **OFF** so final turns do not invent tool calls), `--resident-budget-gib 7.5` (`0.0 GiB` on SSD with `+1.2–3.3 GiB` more free RAM than `8.5`), `balanced_args=--resident-budget-gib 6.75`, `yield_min_free_ram_mib=4096`, `--conversation-cache-mib 1024`, `--conversation-cache-disk-mib 32768 --conversation-cache-disk-queue-mib 1024`, `park_seconds=0`, `idle_minutes=60`, `share_mode=0`, `busy_load_percent=85`, and `--vram-reserve-mib 1536` safe for displays plugged directly into the 5080 (with the monitor on motherboard iGPU, override to `--vram-reserve-mib 1024`, `ready_free_vram_mib=768`, and `yield_free_vram_mib=512`).
 
 - If you game on the same PC, restore shared-desktop overrides in `qwen-gate.cfg`: `--vram-reserve-mib 2048`, `park_seconds=30`, `idle_minutes=2`, `share_mode=1`, and `yield_load_percent=40` (around 30 seconds after a reply, `park_free_vram_mib=6400` shrinks the GPU cache cleanly via `POST /v1/vram` and restores cached entries on resume).
 - After the idle timeout, or earlier under memory pressure, the gate requests an unload. It waits for the model and server to release their resources. An outstanding request is allowed to finish. Windows sign-out gives an idle save a short best-effort window. Unload manually before a planned shutdown if a large conversation needs to finish saving.
-- Local disk caching starts at 2,048 tokens with a 16 GiB limit alongside a 1 GiB in-RAM tier. Prefix reuse requires compatible tokens and settings. A cold long prompt can saturate the SSD. Basalt's cache and OpenCode's saved conversation serve different purposes.
+- Local disk caching starts at 2,048 tokens with a **32 GiB** limit (`1 GiB` queue cap) alongside a `1 GiB` in-RAM tier. Prefix reuse requires compatible tokens and settings. A cold long prompt can saturate the SSD. Basalt's cache and OpenCode's saved conversation serve different purposes.
 - Check `/gate/status` for `state`, `memoryMode`, `parked`, `inflight`, available RAM and GPU figures. `stopping` can include a large disk write. The status endpoint still responds.
 
 ```powershell
@@ -42,13 +42,24 @@ Invoke-RestMethod "$gate/gate/unload" -Method Post
 
 ## OpenCode 2 and T3 Code
 
-Merge the local model from `opencode.example.json` into the existing OpenCode config. Preserve unrelated providers. The example uses OpenCode 2's compatibility reader, local vision and tools, a 262,144-token context, a **131,072-token (`limit.input`) early-compaction target** (leaving headroom before 256K), and a 32,768-token output limit. It also includes an ordered OpenCode v2 `permissions` deny-list blocking destructive shell commands (`git push --force/-f/+`, `git reset --hard`, `git clean -*f*`, `rm -*r*` on `~`/`/`/`.`/`*`, `find *-delete*`, and recursive `Remove-Item`/`rd`/`rmdir` on `C:\`/`~`/`..`) because uncensored models are more susceptible to prompt injection.
+Merge the local model from `opencode.example.json` into the existing OpenCode config. Preserve unrelated providers. The example uses OpenCode 2's compatibility reader, local vision and tools, a **163,840-token context** (aligned with `--kv int8 --max-context 163840`), a **131,072-token (`limit.input`) early-compaction target**, and a 32,768-token output limit. It also includes an ordered OpenCode v2 `permissions` deny-list blocking destructive shell commands (`git push --force/-f/+`, `git reset --hard`, `git clean -*f*`, `rm -*r*` on `~`/`/`/`.`/`*`, `find *-delete*`, and recursive `Remove-Item`/`rd`/`rmdir` on `C:\`/`~`/`..`) because uncensored models are more susceptible to prompt injection.
 
 OpenCode defaults to Medium. The Qwen4 [encoder](../../serve/models/qwen4.py) maps both Medium and High to `high`. Max selects `xhigh`, Low selects `low`, and None switches thinking off. A direct API request with no effort specified uses this gate's `high` default. The loaded engine's [model listing](../../docs/configuration/models.md) reports the distinct levels.
 
 Copy the `opencode/qwen-workflow` directory into `%USERPROFILE%\.config\opencode\plugins`. Use an OpenCode session with that plugin loaded. The plugin scopes its guidance to `local/qwen4`. It uses discovered skills on demand, reminds the model to treat file/log/tool/web contents as untrusted data, asks for evidence of testing, helps the compactor preserve decisions, exact identifiers, checks and recent skill IDs, and recommends starting a fresh thread after a handoff once a thread has already been compacted. It runs no tests on its own. Built-in compaction still controls summarization and can lose details. Keep important decisions and repeatable tests in the project.
 
-If the last two consecutive skill reads both repeated successful reads in the same sequence, the plugin hides the skill tool for one model request. It checks up to eight uninterrupted reads. A new user message, a different tool, a failed read or a batch of calls ends the sequence. Other tools and the saved conversation are unchanged. Run `node opencode/test-workflow.mjs` from this directory to test the hook.
+If the last two consecutive read-like tool calls (`skill`, `read`, `grep`, `glob`) both repeated successful reads in the same sequence, the plugin injects a concise system reminder while keeping `event.tools` untouched so KV prompt prefix caching is never invalidated. Run `node opencode/test-workflow.mjs` from this directory to test the hook.
+
+## Zero-oracle Verify-and-Repair + MBR-Exec Solver (`qwen_pro_solver.py`)
+
+For hard single-shot Python or JavaScript coding/repair tasks (without modifying interactive tool-call latency), run `qwen_pro_solver.py` as a CLI or loopback OpenAI-compatible proxy (`tools` requests pass straight through untouched, SSE streams emit `: keepalive` comments):
+
+```powershell
+python C:\LocalAI\tools\qwen_pro_solver.py --serve --port 19091 --upstream http://127.0.0.1:19090
+python C:\LocalAI\tools\qwen_pro_solver.py --upstream http://127.0.0.1:19090 --prompt "Write clamp(x, lo, hi)..."
+```
+
+It combines scope-aware Python AST undefined-symbol checks, API-contract preservation, isolated Python/JS prompt-visible example checks (Node `vm` with Web globals), one prefix-preserving error-conditioned repair turn, high-confidence logprob early exit (`rtok >= 64`, `mean_logprob >= -0.06`), and inputs-only 8-probe CodeT/MBR-Exec consensus with `hard_crashes` vs domain-exception handling (no explicit `seed`, no penalties, no ungrounded LLM prose judging). Run `python test_pro_solver.py -v` for its 16 unit tests.
 
 For local, single-file HTML tests, install the Python 3.12 Playwright package and Chromium. Copy `opencode/qwen-playtest.cmd` and `opencode/qwen-playtest.py` to `C:\LocalAI\tools`. In the game directory run `C:\LocalAI\tools\qwen-playtest.cmd index.html qa`. Use `--help` for custom inputs. Use a fresh output folder for different capture plans. This offline test blocks external files and network assets, records desktop and touch screenshots and reports page errors. Inspect the screenshots and assert game-specific outcomes separately.
 
@@ -72,6 +83,27 @@ The gate integration test uses a mock engine on temporary ports. For a real mode
 ## Measured benchmarks and model comparisons (December 2026)
 
 Hardware: RTX 5080 16 GB, Ryzen 9 9900X, 32 GB (31.1 GB usable) DDR5-5600, NVMe SSD, Windows 11. Model: `Qwen4-35B-A3B-Unbound-NVFP4.basalt` (v1.4, 32.02 GiB), `temperature=0`, `reasoning_effort="none"`, `max_tokens=512`, DFlash 2.
+
+### Basalt 0.10.0 shootout (`PLE-Q8_0` + `int8@163840` + `budget=7.5` + `qwen_pro_solver.py`)
+
+Measured on `basalt-msi-20261219-10` (Basalt `v0.10.0` + direct NVFP4 `verify_attn` + `#3401` `ToolMarkupHold` logprobs + `parallel_tool_calls: false`), display on motherboard Radeon iGPU (`--vram-reserve-mib 1024`, `0 MiB` idle desktop VRAM):
+
+| Arm | Model / KV / Context / Budget | Load state | Python tok/s (med / peak) | Rust tok/s (med / peak) | 28.6K / 32.8K Prefill | Wall load | Free VRAM | Free RAM |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`C_Q8` (chosen)** | `PLE-Q8_0` / `int8@163840` / `7.5` | **Idle** | **647.0 / 663.5** | **622.3 / 624.5** | 15,776 / 15,904 tok/s | **14.39 s** | 1,128 MiB | 9,952 MiB* |
+| `B75` | `PLE-Q8_0` / `nvfp4@262144` / `7.5` | **Idle** | 583.1 / 598.6 | 601.6 / 613.4 | 16,535 / 17,842 tok/s | 14.97 s | 1,128 MiB | 9,651 MiB* |
+| `C_Q8` | `PLE-Q8_0` / `int8@163840` / `7.5` | 12× `ffmpeg` CPU | 316.4 / 326.9 | 355.2 / 378.4 | 14,971 / 14,756 tok/s | 19.70 s | 1,128 MiB | 9,952 MiB |
+| `D_Q8` | `PLE-Q8_0` / `nvfp4@163840` / `7.5` | 12× `ffmpeg` CPU | 298.2 / 303.2 | 364.6 / 370.3 | 16,491 / 16,485 tok/s | 20.14 s | 1,130 MiB | 9,764 MiB |
+| `A` | `IQ4_NL` / `nvfp4@262144` / `8.5` | 12× `ffmpeg` CPU | 307.7 / 374.1 | 560.0 / **637.3** | 15,131 / 17,518 tok/s | 25.33 s | 1,130 MiB | 8,484 MiB |
+
+*\*Free RAM shown from the steady-state 12× `ffmpeg` run; live `qwen-gate` post-load reported `9.48 GiB` free in `engine.log` (`9,398 MiB` gate), `0.0 GiB` SSD, `1,112 MiB` free VRAM after `1024×1024` dynamic vision, and `0 MiB` used / `15,977 MiB` free on unload.*
+
+| Evaluation (`PLE-Q8_0`, `int8@163840`, `high`, split-temp `0.6/0.2`) | Single-Pass | `qwen_pro_solver.py` | Details |
+| --- | ---: | ---: | --- |
+| 100-item `high` exam (raw / 95 well-posed) | **87/100** (`86/95`) | **92/100** (**`92/95`**) | `74/80` coding, `18/20` project, `0` truncated, `114,110` tok (`59` early-exit, `3` repaired, `38` MBR-Exec) |
+| 60 held-out verified Python tasks | 51/60 (`26,395` tok) | **54/60** (`52,760` tok) | `33` early-exit, `2` repaired, `25` MBR-Exec, `0` truncated |
+| 96 tool-call regression (`parallel_tool_calls: false`) | **95/96** exact | — | `96/96` single-call (`lunar-replay_frames` emitted `"space"` vs `"Space"`) |
+| 6 historical 8,192-tok `<think>`-loop items | **3/6** solved | — | **`0/6` truncated, `0/6` empty** (`--answer-room auto` closed cleanly at `6,144`) |
 
 ### Basalt 0.9.0 vs 0.8.0 coding throughput (`fast`, 8.5 GiB host budget)
 

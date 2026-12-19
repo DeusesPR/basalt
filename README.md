@@ -1,18 +1,18 @@
 # Basalt — 16 GB Blackwell Windows Edition
 
-> **TL;DR:** Run **Qwen4-35B-A3B** (native `NVFP4`, 256K context, vision, tools) on a single **16 GB RTX 5080 + 32 GB RAM** Windows PC at **420–492 tok/s** (or **486–559 tok/s** with the monitor moved to the motherboard iGPU and `--vram-reserve-mib 1024`) on **Basalt 0.10.0**. It loads on demand, keeps zero experts on SSD in `fast`, runs at Normal Windows priority, and unloads cleanly to **~16.0 GiB free VRAM** (`0 MiB` desktop usage on iGPU).
+> **TL;DR:** Run **Qwen4-35B-A3B** (native `NVFP4`, **`PLE-Q8_0`**, **160K `INT8` KV**, vision, tools) on a single **16 GB RTX 5080 + 32 GB RAM** Windows PC at **522–664 tok/s Python / 546–625 tok/s Rust** (median **647.0 / 622.3 tok/s** with the monitor on the motherboard iGPU and `--vram-reserve-mib 1024`) on **Basalt 0.10.0** + direct NVFP4 `verify_attn`, scoring **`92/100` (`92/95` non-artifact)** with the zero-oracle `qwen_pro_solver.py` harness. It loads on demand in ~15 s, keeps zero experts on SSD in `fast`, runs at Normal Windows priority, and unloads cleanly to **~16.0 GiB free VRAM** (`0 MiB` desktop usage on iGPU).
 
 ### Quick Facts
 - **Tested on:** RTX 5080 16 GB · Ryzen 9 9900X · 32 GB DDR5-5600 · NVMe SSD · Windows 11
-- **Engine:** Basalt **0.9.0** (`msi-5080-desktop-08`) + `qwen-gate.exe` on-demand Windows launcher (`http://127.0.0.1:19090/v1`)
-- **Recommended model:** `Qwen4-35B-A3B-Unbound-NVFP4.basalt` (v1.4, 32.02 GiB, `--drafter dflash2`)
-- **Speed (`NVFP4`, DFlash 2):** **486.0–559.1 tok/s** Python / **542.8–555.2 tok/s** Rust (`fast`, display on iGPU, `--vram-reserve-mib 1024`, `13.3 GiB` / `62%` experts in VRAM, `0.0 GiB` on SSD) · **419.8–492.3 tok/s** (display on 5080, `--vram-reserve-mib 1536`) · **93–166 tok/s** (`balanced`) · **50–112 tok/s** (`shared`)
-- **Long prompt & 250K context:** **25,234-token prefill in 1.3 s (18,942 tok/s)** on `reserve=1024` · **2.86 s** 250K follow-up from the 16 GiB SSD cache (even after a full cold reload) + **1 GiB** in-RAM conversation cache
-- **Best setting:** **Medium** reasoning (maps to `high` — **87/100** vs `77/100` on `low`; `Swift-Qwen4-35B-A3B-Heretic` trailed at every level and used **31–94% more tokens**)
-- **Desktop & safety:** Normal-priority gate (`qwen-gate.exe`), 4 auto-profiles (2.75–8.5 GiB host RAM), WSL2 `8 GB` cap guidance, OpenCode 2 / T3 Code plugin, **128K (`131,072`)** early-compaction target, destructive-command deny-list, and offline HTML game playtester
+- **Engine:** Basalt **0.10.0** + direct NVFP4 `verify_attn` (`msi-5080-desktop-08`) + `qwen-gate.exe` on-demand Windows launcher (`http://127.0.0.1:19090/v1`)
+- **Recommended model:** `Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt` (v1.4, `41.55 GiB`, `--ple-row-cache 2097152`, `--drafter dflash2`; lighter `32.02 GiB` `IQ4_NL` pack also works)
+- **Speed (`PLE-Q8_0`, `int8@163840`, DFlash 2, idle host):** **647.0 tok/s** median / **663.5 tok/s** peak Python · **622.3 tok/s** median / **624.5 tok/s** peak Rust (`fast`, `--resident-budget-gib 7.5`, display on iGPU, `--vram-reserve-mib 1024`, `10.5 GiB` / `62%` experts in VRAM, `0.0 GiB` on SSD, **`9.48 GiB` free RAM** post-load) · `nvfp4@262144` also hits **583.1 / 601.6 tok/s** median (peak **637.3 tok/s** on `IQ4_NL`)
+- **Long prompt & cache:** **28.6K / 32.8K prefill at 15.8K–17.8K tok/s** (`1.7–2.1 s`) · `32 GiB` SSD conversation cache (`1 GiB` queue cap) + `1 GiB` in-RAM cache · `2.86 s` 250K cold-restore reference
+- **Coding & agent quality (`high`, split-temp `0.6/0.2`):** **`87/100`** single-pass (`64,581` tok, `87.3%` draft acc) · **`92/100` (`92/95` non-artifact)** zero-oracle `qwen_pro_solver.py` · **`54/60`** vs `51/60` on held-out tasks · **`96/96` single-call (`95/96` exact)** tool calls · **`0/6` truncated** on historical 8,192-tok `<think>` loops
+- **Desktop & safety:** Normal-priority gate (`qwen-gate.exe`), 4 auto-profiles (`2.75–7.5 GiB` host RAM), `--reasoning-budget-tokens 12288 --answer-room auto --thinking-loop-tokens 192 --thinking-max-codeblocks 8`, WSL2 `8 GB` cap guidance, prefix-safe OpenCode 2 / T3 Code plugin, **128K (`131,072`)** early-compaction target inside `163,840`, destructive-command deny-list, and offline HTML game playtester
 - **The catch:** Requires a Blackwell GPU (`sm_120`, RTX 50-series) on Windows and a `.basalt` pack (not GGUF).
 
-**Jump to:** [AI Setup](#option-1-let-your-ai-set-it-up-for-you-recommended) · [Manual Setup](#option-2-5-minute-manual-quick-guide) · [Benchmarks](#basalt-090-benchmarks-rtx-5080-16-gb--ryzen-9-9900x--32-gb-ddr5-5600--nvme-ssd) · [Gate & Full Results](tools/windows_16gb_gate/README.md) · [Under the Hood](#what-changed-under-the-hood-and-ideas-to-push-further)
+**Jump to:** [AI Setup](#option-1-let-your-ai-set-it-up-for-you-recommended) · [Manual Setup](#option-2-5-minute-manual-quick-guide) · [Benchmarks](#basalt-0100-benchmarks-rtx-5080-16-gb--ryzen-9-9900x--32-gb-ddr5-5600--nvme-ssd) · [Gate & Full Results](tools/windows_16gb_gate/README.md) · [Under the Hood](#what-changed-under-the-hood-and-ideas-to-push-further)
 
 ---
 
@@ -56,8 +56,8 @@ uv sync --locked --inexact
 
 Pick **one** `.basalt` pack depending on whether you want **maximum coding & agent tool-call intelligence** (full 4.5-bit Blackwell `NVFP4`, recommended for 16 GB VRAM + 32 GB RAM) or **minimum RAM footprint** (100% VRAM-only STQ packs):
 
-- **Recommended — Uncensored Coding & Agent Flagship (`Qwen4 Unbound 1.4`, 4.5-bit `NVFP4`, `32.02 GiB`):**
-  Download `Qwen4-35B-A3B-Unbound-NVFP4.basalt` (`--revision v1.4`) from [`nokeepai/Qwen4-35B-A3B-Unbound-Basalt`](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-Basalt). Uncensored and preference-trained for exact tool calls, coding, and concise thinking. Holds ~5,890 hottest experts (`9.7 GiB`) in VRAM + ~4,350 colder experts (`7.2 GiB`) and ~700 lendable prompt slots (`--resident-budget-gib 8.75`) in DDR5 RAM with live GPU adaptive swaps, 0-ms async loan returns, and `--drafter dflash2` (**235–397 tok/s** on coding & agent tool calls, falling back automatically to `0 MiB` locked RAM via `--mmap-experts` during heavy builds).
+- **Recommended — Uncensored Coding & Agent Flagship (`Qwen4 Unbound 1.4`, `NVFP4` + `PLE-Q8_0`, `41.55 GiB`):**
+  Download `Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt` (`--revision v1.4`, SHA-256 `c0021c45376a18fb489c5338aa91b1812fb34bcee4944a1811723d6fe47f5b75`) from [`nokeepai/Qwen4-35B-A3B-Unbound-Basalt`](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-Basalt). Adds higher-precision `Q8_0` per-layer embeddings (`--ple-row-cache 2097152`, `~373 MiB`, zero VRAM cost) alongside `NVFP4` experts (`10.5 GiB` / `62%` in VRAM + `6.4 GiB` in DDR5 RAM at `--resident-budget-gib 7.5`), `--kv int8 --max-context 163840`, and `--drafter dflash2` (**647.0 / 622.3 tok/s** median idle). If disk space is tighter, use the lighter **`32.02 GiB` `IQ4_NL` pack** (`Qwen4-35B-A3B-Unbound-NVFP4.basalt`, same repo).
 - **Lightweight 100%-VRAM Uncensored STQ (2.25 bpw, `8.58 GiB` experts — `2.7 GiB` RAM, 100% GPU resident):**
   Download from [`svpak/Qwen4-35B-A3B-Abliterated-STQ-2.25bpw-8GB-Basalt`](https://huggingface.co/svpak/Qwen4-35B-A3B-Abliterated-STQ-2.25bpw-8GB-Basalt).
 - **Standard Calibrated STQ (2.75 bpw, `10.46 GiB` experts — 100% GPU resident up to ~131k context):**
@@ -65,23 +65,25 @@ Pick **one** `.basalt` pack depending on whether you want **maximum coding & age
 
 ### 4. Run the Server
 
-#### Mode A — Direct Server (simplest, tuned for `Qwen4-35B-A3B-Unbound-NVFP4.basalt`)
+#### Mode A — Direct Server (simplest, tuned for `Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt`)
 ```bat
 mkdir cache\qwen-conv
 
 .venv\Scripts\python.exe -m serve.server ^
   --engine-bin bin\basalt.exe ^
-  --model C:\path\to\Qwen4-35B-A3B-Unbound-NVFP4.basalt ^
+  --model C:\path\to\Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt ^
   --host 127.0.0.1 --port 18080 --alias qwen4 ^
-  --max-running 1 --max-context 262144 --kv nvfp4 --ple-io direct --drafter dflash2 ^
-  --ram-reserve-mib 3072 --reasoning-effort high --temperature 0.6 --top-p 0.95 --vision dynamic ^
-  --vram-reserve-mib 1536 --resident-budget-gib 8.5 --checkpoint-pool-mib 256 ^
-  --conversation-cache-mib 1024 --conversation-cache-disk-mib 16384 --conversation-cache-disk-min-tokens 2048 ^
-  --conversation-cache-dir cache\qwen-conv --conversation-cache-disk-queue-mib 2176 ^
-  --expert-profile cache\qwen-conv\unbound14-expert.prof --expert-profile-save cache\qwen-conv\unbound14-expert.prof ^
+  --max-running 1 --max-context 163840 --kv int8 --ple-io direct --ple-row-cache 2097152 --drafter dflash2 ^
+  --ram-reserve-mib 3072 --reasoning-effort high --reasoning-budget-tokens 12288 --answer-room auto ^
+  --thinking-loop-tokens 192 --thinking-max-codeblocks 8 ^
+  --thinking-temperature 0.6 --temperature 0.2 --top-p 0.95 --vision dynamic ^
+  --vram-reserve-mib 1536 --resident-budget-gib 7.5 --checkpoint-pool-mib 256 ^
+  --conversation-cache-mib 1024 --conversation-cache-disk-mib 32768 --conversation-cache-disk-min-tokens 2048 ^
+  --conversation-cache-dir cache\qwen-conv --conversation-cache-disk-queue-mib 1024 ^
+  --expert-profile cache\qwen-conv\unbound14-v10-expert.prof --expert-profile-save cache\qwen-conv\unbound14-v10-expert.prof ^
   --exp file_backed_vram=1
 ```
-*(For the smaller 2.25/2.75 bpw 100%-VRAM STQ packs, use `--vram-reserve-mib 1000 --resident-budget-gib 1` — Basalt automatically skips the host RAM copy when all 10,240 experts fit in VRAM.)*
+*(With your monitor on the motherboard iGPU instead of the 5080, lower `--vram-reserve-mib 1536` to `1024`. For the smaller `32.02 GiB` `IQ4_NL` pack omit `--ple-row-cache 2097152`, and for 100%-VRAM 2.25/2.75 bpw STQ packs use `--vram-reserve-mib 1000 --resident-budget-gib 1`.)*
 Your OpenAI- & Anthropic-compatible API is now live at `http://127.0.0.1:18080/v1` (web UI at `http://127.0.0.1:18080/`).
 
 #### Mode B — Desktop gate
@@ -94,24 +96,31 @@ Merge the local provider from [the example](tools/windows_16gb_gate/opencode.exa
 
 ---
 
-## Basalt 0.9.0 Benchmarks (RTX 5080 16 GB · Ryzen 9 9900X · 32 GB DDR5-5600 · NVMe SSD)
+## Basalt 0.10.0 Benchmarks (RTX 5080 16 GB · Ryzen 9 9900X · 32 GB DDR5-5600 · NVMe SSD)
 
-Measured on **`Qwen4-35B-A3B-Unbound-NVFP4.basalt`** (v1.4, `32.02 GiB`, `262,144` max context, `--kv nvfp4`, `--drafter dflash2`, greedy, `reasoning_effort="none"`, 512 tokens). Full tables — including `--pool-workers` sweeps, `#2822` park/resume parity, memory lifecycle, and verification — are in [tools/windows_16gb_gate/README.md](tools/windows_16gb_gate/README.md).
+Measured on **`Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt`** (`41.55 GiB`, `--ple-row-cache 2097152`, `--drafter dflash2`, `--vram-reserve-mib 1024` with display on Radeon iGPU) and compared against `0.9.0` / `0.8.0` baselines. Full tables — including `--gpu-plan` matrix, `#2822` park/resume parity, `qwen_pro_solver.py`, and memory lifecycle — are in [tools/windows_16gb_gate/README.md](tools/windows_16gb_gate/README.md).
 
 | Profile / Build | Python tok/s | Rust tok/s | Experts on SSD | Post-load free VRAM |
 |---|---:|---:|---:|---:|
-| **Basalt 0.9.0 `fast` (display on iGPU, reserve `1024`, `cuda0=13.3 GiB`)** | **486.0–559.1** | **542.8–555.2** | **0.0 GiB** | 1,130 MiB |
-| **Basalt 0.9.0 `fast`** (display on iGPU, reserve `1536`, `cuda0=12.8 GiB`) | 436.7 | 483.8 | **0.0 GiB** | 1,642 MiB |
-| **Basalt 0.9.0 `fast`** (display on 5080, reserve `1536`, example default) | **419.8** | **492.3** | **0.0 GiB** | 1,667 MiB |
-| **Basalt 0.9.0 `fast`** (display on 5080, reserve `2048`) | **424.0** | **478.7** | 0.2 GiB | 2,174 MiB |
+| **Basalt 0.10.0 `fast` (`PLE-Q8_0`, `int8@163840`, budget `7.5`, idle)** | **647.0** (peak **663.5**) | **622.3** (peak **624.5**) | **0.0 GiB** | 1,128 MiB |
+| **Basalt 0.10.0 `fast` (`PLE-Q8_0`, `nvfp4@262144`, budget `7.5`, idle)** | 583.1 (peak 598.6) | 601.6 (peak 613.4) | **0.0 GiB** | 1,128 MiB |
+| **Basalt 0.10.0 `fast` (`IQ4_NL`, `nvfp4@262144`, budget `8.5`, CPU busy)** | 307.7 (peak 374.1) | 560.0 (peak **637.3**) | **0.0 GiB** | 1,130 MiB |
+| Basalt 0.9.0 `fast` (`IQ4_NL`, `nvfp4@262144`, iGPU, reserve `1024`) | 486.0–559.1 | 542.8–555.2 | **0.0 GiB** | 1,130 MiB |
+| Basalt 0.9.0 `fast` (display on 5080, reserve `1536`, example default) | 419.8 | 492.3 | **0.0 GiB** | 1,667 MiB |
 | Basalt 0.8.0 `fast` (`--pool-workers 9`, reserve `2048`) | 375.4 | 418.8 | 0.2 GiB | 2,172 MiB |
-| Basalt 0.8.0 `balanced` (`4.75 GiB` host, `--pool-workers 8`, reserve `2048`) | 190.9 | 302.4 | 3.4 GiB | 2,157 MiB |
 
-- **Long prompt & 250K context:** At `reserve=1024` (display on iGPU), **25,234** uncached prompt tokens read in **1.3 s (18,942 tok/s)** (`1024×1024` dynamic vision `200 OK`, `1,192 MiB` free VRAM afterward). `balanced` 0.8.0 250K reference (`250,754` tok): warm first read **`21.16 s`**; follow-up after full cold reload reusing 250,780/250,808 tokens from 16 GiB SSD cache: **`2.86 s`**.
-- **Why Medium (`high`) reasoning & Unbound 1.4?** On 100 matched tasks (80 coding + 20 real-project repairs, 8,192 cap, `--spec 0 --reproducible`):
-  - **Unbound 1.4 by effort:** Off `72/100` (`15,378` tok) · Low `77/100` (`39,626` tok) · **Medium/High `87/100` (`62,626` tok, 5.98 s median)** · Max `87/100` (`81,483` tok).
-  - **vs. Swift-Qwen4-35B-A3B-Heretic (NVFP4, rev `d68ef63e`):** Swift trailed at every effort (`69/100` off, `83/100` high, `84/100` xhigh) and used **+30.5% to +94.3% more tokens** (`121,709` vs `62,626` at high, hitting the 8,192 cap 4× vs 0×). Fast tool calls tied `96/96`.
-  - **vs. two local rank-8 LoRA adapters (320 coding tasks):** `287/320` vs `290/320` (p=0.648) and `292/320` (p=0.383) at high; both adapters regressed on defect-identification reviews (`5/20` vs `12/20`).
+- **Long prompt, memory & live gate:** On `C_Q8` (`int8@163840`, budget `7.5`), cold gate load took **`14.99 s`** (`9.48 GiB` free RAM in engine log vs `6.14 GiB` at `budget=8.5`, `0.0 GiB` SSD, `1,128 MiB` free VRAM → `1,112 MiB` after `1024×1024` dynamic vision → **`0 MiB` used / `15,977 MiB` free** on unload). `28.6K / 32.8K` uncached prefill ran at **`15.8K–17.8K tok/s`** (`1.7–2.1 s`, `3/3` needles retrieved). `250K` reference: `2.86 s` follow-up after full cold reload from SSD cache.
+- **Zero-oracle coding & agent suite (`Basalt 0.10.0`, `PLE-Q8_0`, `int8@163840`, split-temp `0.6/0.2`, `high`):**
+
+| Benchmark | `0.9.0` Baseline | `0.10.0` Single-Pass | `0.10.0` + `qwen_pro_solver.py` | Notes |
+|---|---:|---:|---:|---|
+| **100-item `high` exam (raw)** | 86/100 (`67,175` tok) | **87/100** (`64,581` tok) | **92/100** (`114,110` tok) | `74/80` coding, `18/20` project, `0` truncated |
+| **95 well-posed items (excl. 5 MBPP artifacts)** | 86/95 (90.5%) | 86/95 (90.5%) | **92/95 (96.8%)** | Only 3 real defects left; `59` early-exit, `3` repaired, `38` MBR-Exec |
+| **60 held-out verified Python tasks** | — | 51/60 (`26,395` tok) | **54/60** (`52,760` tok) | `+5.0 pp` unseen generalization; `0` truncated |
+| **96 tool-call regression (`high`)** | 94/96 (`0.8`) | **95/96** exact | — | `96/96` single-call (`parallel_tool_calls: false`) |
+| **6 historical 8,192-tok `<think>` loops** | `6/6` truncated / empty | **`0/6` truncated / empty** | — | `3/6` solved; `--answer-room auto` closed cleanly at `6,144` |
+
+- **Effort & model choice (earlier `--spec 0 --reproducible` baseline on 100 matched tasks):** Unbound 1.4 **Medium/High `87/100`** (`62,626` tok) vs Off `72/100`, Low `77/100`, Max `87/100` (`81,483` tok); `Swift-Qwen4-35B-A3B-Heretic` trailed at every level (`69/83/84`) using **+30.5% to +94.3%** more tokens; two rank-8 LoRA adapters tied coding (`290–292/320` vs `287/320`) but regressed on defect-identification reviews (`5/20` vs `12/20`).
 
 ---
 
@@ -135,12 +144,11 @@ Tested on `Qwen4-35B-A3B` STQ 2.25 bpw (`23.75 GiB` pack, `262,144` max context,
 
 ## What Changed Under the Hood (and Ideas to Push Further)
 
-### Implemented in `msi-5080` (on top of Basalt 0.9.0)
-1. **Parallel File-Order Direct-Host Windows Loader (`src/core/loader.cpp`):** Replaces serialized NTFS unbuffered mapped reads with multi-threaded file-order buffered reads, sorting host reads in ascending `(file, offset)` order and bypassing double-staged GPU host copies on unaligned `1,769,488 B` NVFP4 expert blobs (cutting `19.9 GiB` GPU+RAM load time from `19.9 s -> 10.7 s`).
-2. **Basalt 0.9.0 + Reserve-Safe Park/Resume (`#2822` & `#3068`):** Combines upstream 0.9.0's L3-aware CCD `--pool-workers auto` (`pool=11` on 9900X) and Zen 5 AVX-512 kernels with full `xcache.restore()` across both bulk file reloads and regrow refills (eliminating post-park CPU prompt fallbacks), plus `effective_reserve_mib()` across KV ceiling/regrow/fit/graph room sizing.
-3. **Exclusive Own-First Prompt Buffers & Sync-Free `Loader` Refills (`src/models/qwen4exp/serve/`):** Allocates short/medium prompt buffers directly in free VRAM when room allows, refills large loans via the multi-threaded file-order `Loader`, and avoids full-device `cudaFreeHost` staging syncs on routine `<512`-slot refills.
-4. **Normal-Priority Windows Gate & 1 GiB In-RAM Cache (`tools/windows_16gb_gate/`):** Removes `CREATE_BELOW_NORMAL_PRIORITY` in `desktop.cs` and pairs NVML GPU checks with `--conversation-cache-mib 1024 --conversation-cache-disk-mib 16384`.
-5. **Lossless Exit Conversation Flush, Learned Expert Profile & Sparse V3 LRU PLE Cache (`src/ngram/ple_reader.cpp`):** Flushes trailing conversation tokens (`stale = 1`, `--conversation-cache-disk-min-tokens 2048`) and learned `--expert-profile-save` rankings on clean unload, and persists the 8-way LRU PLE `RowCache` in exact recency order using sparse `BSLTPLE3` format with FNV-1a checksum + 64 KiB pack-header fingerprint (`~629 KB` on disk).
+### Implemented in `msi-5080` (on top of Basalt 0.10.0)
+1. **Basalt 0.10.0 + Direct NVFP4 `verify_attn` & Tool Guards:** Merges upstream `v0.10.0` (DFlash 2 CUDA graphs + `candidate_path` pair scores, split-temperature `soft.set()`, `<think>` tool-call hold, orphan tool tail cleanup, union grammar, publish-after-copy regrow) with cherry-picked direct-decode NVFP4 `verify_attn` (`3e7984eca`/`499d22abb`), `ToolMarkupHold` logprobs alignment (`#3401`), and `parallel_tool_calls: false` enforcement (`9768c150d`), preserving `effective_reserve_mib()` and fork victim-quota guards.
+2. **Zero-Oracle Verify-and-Repair + CodeT/MBR-Exec Solver ([`qwen_pro_solver.py`](tools/windows_16gb_gate/qwen_pro_solver.py)):** Standalone CLI and `--serve --port 19091` OpenAI-compatible loopback proxy combining scope-aware Python AST undefined-name checks, API-contract preservation, isolated Python/JS prompt-visible example runners (with Node `vm` Web globals), error-conditioned repair, high-confidence logprob early exit, and inputs-only 8-probe MBR-Exec consensus (passing `tools` requests straight through).
+3. **Parallel File-Order Direct-Host Windows Loader & Reserve-Safe Park/Resume (`src/core/loader.cpp`, `src/models/qwen4exp/serve/`):** Multi-threaded ascending `(file, offset)` reads, unaligned NVFP4 bypass, own-first prompt buffers, full `xcache.restore()` across both bulk file reloads and regrow refills (`#2822`), and sparse `BSLTPLE3` LRU PLE persistence (`--ple-row-cache 2097152`).
+4. **Calibrated 0.10.0 Gate & Prefix-Safe OpenCode Plugin (`tools/windows_16gb_gate/`):** `--resident-budget-gib 7.5` (`+1.2–3.3 GiB` free RAM headroom vs `8.5` with `0.0 GiB` SSD spill), `32 GiB` SSD disk cache (`1 GiB` queue cap), `balanced_args=--resident-budget-gib 6.75`, `yield_min_free_ram_mib=4096`, outer exception hardening in `qwen-gate.cs`, and prefix-preserving repeat-read guidance in `qwen-workflow/index.js` (no longer mutates `event.tools`).
 
 ### Open Ideas for Contributors
 - **Unified Elastic VRAM "Soft-Park" (`POST /v1/vram` + Elastic KV):** Lend ~8 GiB of `xcache` back to other GPU apps in `<50 ms` without unloading, once capacity accounting across `128 MiB` head segments and dynamic vision own-VRAM fallback are unified.

@@ -79,8 +79,8 @@ for (const req of [repeated(), reads("a", "a", "a"), reads("a", "b", "c", "a", "
   const snapshot = JSON.stringify(before)
   context(req)
   context(req)
-  assert.deepEqual(Object.keys(req.tools), ["write", "shell"])
-  assert.ok(sharedTools.skill)
+  assert.strictEqual(req.tools, sharedTools)
+  assert.deepEqual(Object.keys(req.tools), ["skill", "write", "shell"])
   assert.equal(JSON.stringify(before), snapshot)
   assert.deepEqual(req.messages.slice(0, -1), before.slice(0, -5))
   assert.equal(req.messages.at(-1).role, "tool")
@@ -91,6 +91,7 @@ for (const req of [repeated(), reads("a", "a", "a"), reads("a", "b", "c", "a", "
 for (const req of [reads("a", "b", "a"), reads("a", "b", "c", "d"), reads("a", "a"), reads("a", "a", "a", "b")]) {
   context(req)
   assert.ok(req.tools.skill)
+  assert.equal(req.system.filter(p => p.text.includes("Repeated skill reads")).length, 0)
 }
 for (const change of [
   req => { req.agent = "explore" },
@@ -109,12 +110,38 @@ for (const change of [
   change(req)
   context(req)
   assert.ok(req.tools.skill)
+  assert.equal(req.system.filter(p => p.text.includes("Repeated skill reads")).length, 0)
 }
 const noTools = repeated()
 noTools.tools = {skill: {}}
 context(noTools)
-assert.deepEqual(noTools.tools, {})
-assert.match(noTools.system.at(-1).text, /No tools are available/)
+assert.deepEqual(noTools.tools, {skill: {}})
+assert.match(noTools.system.at(-1).text, /Answer the user's request directly/)
+const toolReads = (tool, input, value = "same") => {
+  const req = request()
+  req.tools = { read: {}, grep: {}, glob: {}, edit: {} }
+  for (let n = 0; n < 3; n++) {
+    const id = tool + "-" + n
+    req.messages.push(
+      { role: "assistant", content: [{ type: "tool-call", id, name: tool, input }] },
+      { role: "tool", content: [{ type: "tool-result", id, name: tool, result: { type: "text", value } }] }
+    )
+  }
+  return req
+}
+for (const [tool, input] of [["read", { path: "a.py" }], ["grep", { pattern: "foo" }], ["glob", { pattern: "*.js" }]]) {
+  const req = toolReads(tool, input)
+  const sharedTools = Object.freeze(req.tools)
+  context(req)
+  assert.strictEqual(req.tools, sharedTools)
+  assert.equal(req.messages.length, 6)
+  assert.match(req.messages.at(-1).content[0].result.value, /\[OpenCode\] Repeated identical read detected\./)
+  assert.equal(req.system.filter(p => p.text.includes("Repeated identical read detected (" + tool + ")")).length, 1)
+}
+const diffInput = toolReads("read", { path: "a.py" })
+diffInput.messages[2].content[0].input = { path: "b.py" }
+context(diffInput)
+assert.equal(diffInput.system.filter(p => p.text.includes("Repeated identical read")).length, 0)
 const withText = repeated()
 withText.messages.at(-2).content.push({type: "text", text: "I found a rendering bug."})
 context(withText)
@@ -130,4 +157,4 @@ assert.equal(richOriginal.at(-1).content[0].result.value.length, 1)
 assert.equal(rich.messages.at(-1).content[0].result.value[0].text, "from file")
 assert.match(rich.messages.at(-1).content[0].result.value[1].text, /Skill loading is complete/)
 assert.doesNotMatch(JSON.stringify(rich.system), /from file/)
-console.log("PASS model isolation, role and tool guards, skill handoff, repeated skill reads and recovery")
+console.log("PASS model isolation, role and tool guards, skill handoff, prefix-safe repeated reads and recovery")
