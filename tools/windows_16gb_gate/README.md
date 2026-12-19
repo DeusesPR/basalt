@@ -86,6 +86,20 @@ Hardware: RTX 5080 16 GB, Ryzen 9 9900X, 32 GB (31.1 GB usable) DDR5-5600, NVMe 
 
 - **`#2822` park/resume parity (`--adapt-swaps 0 --spec 0`, `file_backed_vram=1`):** shrinking `5708 -> 3033` slots (`6,189 MiB` free VRAM) and regrowing `3033 -> 5708` slots (`1,675 MiB` free VRAM) produced identical 128-token greedy outputs (`542/542` chars) with uncached 308-token net prompt read `178 ms` before vs `141 ms` after.
 
+### Dedicated RTX 5080 (HDMI on motherboard Radeon iGPU, `0 MiB` idle desktop VRAM)
+
+With the monitor driven by the Ryzen 9 9900X iGPU (`nvidia-smi`: `0 MiB` used, gate: `15,977 MiB` free, CUDA: `14.634 GiB` free), Windows WDDM's `paged_free_after_reserve()` clamps any `--vram-reserve-mib <= 1024` at `runtime_free - 256 MiB` (`cuda0=13.3 GiB`, `62%` of all experts in VRAM, `1,130 MiB` free on `nvidia-smi`, `365 MiB` free in WDDM `cudaMemGetInfo`):
+
+| Reserve (`--vram-reserve-mib`) | `cuda0` | Python tok/s | Rust tok/s | Post-load free VRAM | Post-vision free VRAM (1024×1024) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `1536` (display on iGPU) | 12.8 GiB | 436.7 | 483.8 | 1,642 MiB | 1,630 MiB |
+| **`1024` (display on iGPU, recommended headless)** | **13.3 GiB** | **510.6** (repeats: 486.0, 559.1) | **542.8** (repeats: 549.5, 555.2) | **1,130 MiB** | **1,118–1,192 MiB** |
+| `768` (clamped to same WDDM ceiling) | 13.3 GiB | 504.0 | 555.2 | 1,128 MiB | 1,116 MiB |
+| `512` (clamped to same WDDM ceiling) | 13.3 GiB | 478.6 | 546.7 | 1,128 MiB | 1,116 MiB |
+
+- **25K prefill at `reserve=1024`:** `25,234` uncached prompt tokens read in **`1.3 s` (`18,942.0 tok/s`)**, `0.0 GiB` experts on SSD.
+- **Headless/iGPU gate override:** when using `--vram-reserve-mib 1024`, also lower `ready_free_vram_mib=768` and `yield_free_vram_mib=512` in `qwen-gate.cfg` (the example file keeps `1536` / `1152` / `768` safe for displays plugged directly into the GPU).
+
 ### Sampling A/B with DFlash 2 on Basalt 0.9.0 (`high` effort, 100 tasks, `seed=42`, `top_k=20`, `max_tokens=8192`)
 
 Same 80 coding exercises + 20 isolated project repairs on live `fast` flags (`--vram-reserve-mib 1536`, `auto` `11` workers, DFlash 2 on):

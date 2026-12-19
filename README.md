@@ -1,13 +1,13 @@
 # Basalt — 16 GB Blackwell Windows Edition
 
-> **TL;DR:** Run **Qwen4-35B-A3B** (native `NVFP4`, 256K context, vision, tools) on a single **16 GB RTX 5080 + 32 GB RAM** Windows PC at **420–492 tok/s** (up to **510 tok/s** at lower VRAM reserve) on **Basalt 0.9.0**. It loads on demand, keeps zero experts on SSD in `fast`, runs at Normal Windows priority, and unloads cleanly to **~14.8 GiB free VRAM**.
+> **TL;DR:** Run **Qwen4-35B-A3B** (native `NVFP4`, 256K context, vision, tools) on a single **16 GB RTX 5080 + 32 GB RAM** Windows PC at **420–492 tok/s** (or **486–559 tok/s** with the monitor moved to the motherboard iGPU and `--vram-reserve-mib 1024`) on **Basalt 0.9.0**. It loads on demand, keeps zero experts on SSD in `fast`, runs at Normal Windows priority, and unloads cleanly to **~16.0 GiB free VRAM** (`0 MiB` desktop usage on iGPU).
 
 ### Quick Facts
 - **Tested on:** RTX 5080 16 GB · Ryzen 9 9900X · 32 GB DDR5-5600 · NVMe SSD · Windows 11
 - **Engine:** Basalt **0.9.0** (`msi-5080-desktop-08`) + `qwen-gate.exe` on-demand Windows launcher (`http://127.0.0.1:19090/v1`)
 - **Recommended model:** `Qwen4-35B-A3B-Unbound-NVFP4.basalt` (v1.4, 32.02 GiB, `--drafter dflash2`)
-- **Speed (`NVFP4`, DFlash 2):** **419.8–492.3 tok/s** (`fast`, `auto` 11 CCD workers, `--vram-reserve-mib 1536`, `0.0 GiB` on SSD) · **435.0–510.5 tok/s** (`--vram-reserve-mib 1024`) · **93–166 tok/s** (`balanced`) · **50–112 tok/s** (`shared`)
-- **250K context:** **21.2 s** warm first read · **2.86 s** follow-up from the 16 GiB SSD cache (even after a full cold reload) + **1 GiB** in-RAM conversation cache
+- **Speed (`NVFP4`, DFlash 2):** **486.0–559.1 tok/s** Python / **542.8–555.2 tok/s** Rust (`fast`, display on iGPU, `--vram-reserve-mib 1024`, `13.3 GiB` / `62%` experts in VRAM, `0.0 GiB` on SSD) · **419.8–492.3 tok/s** (display on 5080, `--vram-reserve-mib 1536`) · **93–166 tok/s** (`balanced`) · **50–112 tok/s** (`shared`)
+- **Long prompt & 250K context:** **25,234-token prefill in 1.3 s (18,942 tok/s)** on `reserve=1024` · **2.86 s** 250K follow-up from the 16 GiB SSD cache (even after a full cold reload) + **1 GiB** in-RAM conversation cache
 - **Best setting:** **Medium** reasoning (maps to `high` — **87/100** vs `77/100` on `low`; `Swift-Qwen4-35B-A3B-Heretic` trailed at every level and used **31–94% more tokens**)
 - **Desktop & safety:** Normal-priority gate (`qwen-gate.exe`), 4 auto-profiles (2.75–8.5 GiB host RAM), WSL2 `8 GB` cap guidance, OpenCode 2 / T3 Code plugin, **128K (`131,072`)** early-compaction target, destructive-command deny-list, and offline HTML game playtester
 - **The catch:** Requires a Blackwell GPU (`sm_120`, RTX 50-series) on Windows and a `.basalt` pack (not GGUF).
@@ -100,13 +100,14 @@ Measured on **`Qwen4-35B-A3B-Unbound-NVFP4.basalt`** (v1.4, `32.02 GiB`, `262,14
 
 | Profile / Build | Python tok/s | Rust tok/s | Experts on SSD | Post-load free VRAM |
 |---|---:|---:|---:|---:|
-| **Basalt 0.9.0 `fast`** (`auto` `11` workers, reserve `1536`, chosen default) | **419.8** | **492.3** | **0.0 GiB** | 1,667 MiB |
-| **Basalt 0.9.0 `fast`** (`auto` `11` workers, reserve `1024`) | **435.0** | **510.5** | **0.0 GiB** | 1,143 MiB |
-| **Basalt 0.9.0 `fast`** (`auto` `11` workers, reserve `2048`) | **424.0** | **478.7** | 0.2 GiB | 2,174 MiB |
+| **Basalt 0.9.0 `fast` (display on iGPU, reserve `1024`, `cuda0=13.3 GiB`)** | **486.0–559.1** | **542.8–555.2** | **0.0 GiB** | 1,130 MiB |
+| **Basalt 0.9.0 `fast`** (display on iGPU, reserve `1536`, `cuda0=12.8 GiB`) | 436.7 | 483.8 | **0.0 GiB** | 1,642 MiB |
+| **Basalt 0.9.0 `fast`** (display on 5080, reserve `1536`, example default) | **419.8** | **492.3** | **0.0 GiB** | 1,667 MiB |
+| **Basalt 0.9.0 `fast`** (display on 5080, reserve `2048`) | **424.0** | **478.7** | 0.2 GiB | 2,174 MiB |
 | Basalt 0.8.0 `fast` (`--pool-workers 9`, reserve `2048`) | 375.4 | 418.8 | 0.2 GiB | 2,172 MiB |
 | Basalt 0.8.0 `balanced` (`4.75 GiB` host, `--pool-workers 8`, reserve `2048`) | 190.9 | 302.4 | 3.4 GiB | 2,157 MiB |
 
-- **250K context (`balanced` 0.8.0 reference, 250,754 tok):** warm first read **`21.16 s`** (cold mmap under contention: `113.98 s`); follow-up after full cold reload reusing 250,780/250,808 tokens from 16 GiB SSD cache: **`2.86 s`**.
+- **Long prompt & 250K context:** At `reserve=1024` (display on iGPU), **25,234** uncached prompt tokens read in **1.3 s (18,942 tok/s)** (`1024×1024` dynamic vision `200 OK`, `1,192 MiB` free VRAM afterward). `balanced` 0.8.0 250K reference (`250,754` tok): warm first read **`21.16 s`**; follow-up after full cold reload reusing 250,780/250,808 tokens from 16 GiB SSD cache: **`2.86 s`**.
 - **Why Medium (`high`) reasoning & Unbound 1.4?** On 100 matched tasks (80 coding + 20 real-project repairs, 8,192 cap, `--spec 0 --reproducible`):
   - **Unbound 1.4 by effort:** Off `72/100` (`15,378` tok) · Low `77/100` (`39,626` tok) · **Medium/High `87/100` (`62,626` tok, 5.98 s median)** · Max `87/100` (`81,483` tok).
   - **vs. Swift-Qwen4-35B-A3B-Heretic (NVFP4, rev `d68ef63e`):** Swift trailed at every effort (`69/100` off, `83/100` high, `84/100` xhigh) and used **+30.5% to +94.3% more tokens** (`121,709` vs `62,626` at high, hitting the 8,192 cap 4× vs 0×). Fast tool calls tied `96/96`.
